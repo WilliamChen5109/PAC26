@@ -1,0 +1,10 @@
+# 要求8个进程绑分别绑到8个NUMA，这里用的是NUMA ID为8~15的NUMA上的CPU核心ID，每个进程可设置36个线程，每个线程对应一个CPU核心
+#跳过每个NUMA节点的前1个和后1个核心（保留中间36个） 
+rank 0=localhost slot=305-340
+rank 1=localhost slot=343-378
+rank 2=localhost slot=381-416
+rank 3=localhost slot=419-454
+rank 4=localhost slot=457-492
+rank 5=localhost slot=495-530
+rank 6=localhost slot=533-568
+rank 7=localhost slot=571-606
