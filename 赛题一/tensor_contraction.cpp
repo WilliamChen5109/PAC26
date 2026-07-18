@@ -245,7 +245,7 @@ void testcase2(MPI_Comm comm)
     if (rank == 0) {
         cout << "\nTest Case 2: (" << p << "," << q << "," << r << ") x (" 
              << t << "," << p << "," << r << "," << s << ") -> (" 
-             << q_per_proc << "," << t << "," << s << ")" << endl;
+             << q << "," << t << "," << s << ")" << endl;
     }
 
     // Rank 0 生成完整B数据
