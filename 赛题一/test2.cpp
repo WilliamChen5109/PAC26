@@ -314,7 +314,6 @@ double check_relative_error(const VecA &result, const VecB &reference,
 vector<double> generate_tensor(size_t n, int seed = 12345)
 {
     vector<double> data(n);
-
     #pragma omp parallel for schedule(static)
     for (size_t i = 0; i < n; ++i) {
         uint64_t x = static_cast<uint64_t>(i) ^
