@@ -6,7 +6,9 @@
 //
 // HBM data path (opt-in): the profile shows both cases are bandwidth bound
 // (B broadcast + MMA operand feed). Bandwidth-critical buffers placed in HBM:
-// A_packed, B_packed, B_panels, C_local, and per-thread c_tiles.
+// A_packed, B_packed, B_panels. (C_local and per-thread c_tiles were tried in
+// HBM but regressed — c_tiles is tiny/cache-resident and re-allocated per
+// panel, so numa_alloc's page-granular overhead dominates; kept in DDR.)
 // Enable with -DUSE_HBM -DHBM_OFFSET=16 and link -lnuma.
 // Each rank maps to its *local* HBM: hbm_node = cpu_numa + HBM_OFFSET
 // (do NOT pin all ranks to one HBM_NODE — that OOMs and aborts).
@@ -523,7 +525,7 @@ void tail_case2(const double *A_local, const double *B_local, double *C_local,
 } // namespace
 
 void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
-                       DVec& C_local, MPI_Comm comm,
+                       vector<double>& C_local, MPI_Comm comm,
                        int p, int q, int r, int s,
                        ProfileStats *profile = nullptr)
 {
@@ -634,7 +636,7 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
             double local_c_store = 0.0;
 
             double scratch_start = profile_mark(profile);
-            DVec c_tiles(QB_GROUP * MMA_M * MMA_N);
+            vector<double> c_tiles(QB_GROUP * MMA_M * MMA_N);
             local_scratch_alloc += profile_elapsed(profile, scratch_start);
 
             while (true) {
@@ -790,7 +792,7 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
 }
 
 void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
-                       DVec &C_local, MPI_Comm comm,
+                       vector<double> &C_local, MPI_Comm comm,
                        int p, int q, int r, int s, int t,
                        ProfileStats *profile = nullptr)
 {
@@ -900,7 +902,7 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
             double local_c_store = 0.0;
 
             double scratch_start = profile_mark(profile);
-            DVec c_tiles(QB_GROUP * MMA_M * MMA_N);
+            vector<double> c_tiles(QB_GROUP * MMA_M * MMA_N);
             local_scratch_alloc += profile_elapsed(profile, scratch_start);
 
             while (true) {
@@ -1213,7 +1215,7 @@ void testcase1(MPI_Comm comm)
 
     size_t c_local_size = static_cast<size_t>(q_per_proc) * s;
     double profile_phase_start = profile_mark(profile_ptr);
-    DVec C_local(c_local_size, 0.0);
+    vector<double> C_local(c_local_size, 0.0);
     profile_add(profile_ptr, PROFILE_C_LOCAL_ALLOC_ZERO,
                 profile_elapsed(profile_ptr, profile_phase_start));
 
@@ -1284,7 +1286,7 @@ void testcase2(MPI_Comm comm)
 
     size_t c_local_size = static_cast<size_t>(q_per_proc) * t * s;
     double profile_phase_start = profile_mark(profile_ptr);
-    DVec C_local(c_local_size, 0.0);
+    vector<double> C_local(c_local_size, 0.0);
     profile_add(profile_ptr, PROFILE_C_LOCAL_ALLOC_ZERO,
                 profile_elapsed(profile_ptr, profile_phase_start));
 
