@@ -150,9 +150,11 @@ namespace {
 constexpr int MMA_M = 32;
 constexpr int MMA_N = 16;
 #ifndef MMA_K_MAIN
-#define MMA_K_MAIN 256
+#define MMA_K_MAIN 128
 #endif
 static_assert(MMA_K_MAIN > 0, "MMA_K_MAIN must be positive");
+static_assert(MMA_K_MAIN == 128,
+              "Current tuned path keeps only MMA_K_MAIN=128");
 constexpr int QB_GROUP = 4; // A tiles kept resident while sweeping an sb chunk
 
 // Current KUPL F64 library only provides 32x16 for M/N. Keep N unextended.
@@ -163,13 +165,7 @@ static_assert(MMA_N_GROUP == 1,
               "F64 MMA_N_GROUP > 1 is unsupported by the current KUPL library");
 constexpr int MMA_N_TILE = MMA_N * MMA_N_GROUP;
 
-// Keep Case1 and reference on the known-good x1-expanded K path. Case2 can
-// opt into native 32x16x512 for isolation against the reference path.
-#ifndef USE_NATIVE_K512_OPS_CASE2
-#define USE_NATIVE_K512_OPS_CASE2 1
-#endif
-
-// Empirically best with MMA_K_MAIN=512: SB_CHUNK=8.
+// Keep the known-good x1-expanded K path.
 #ifndef SB_CHUNK
 #define SB_CHUNK 8
 #endif
@@ -290,7 +286,7 @@ vector<double> generate_tensor(size_t n, int seed = 12345)
     return data;
 }
 
-template<int KC, int NG, bool UseNativeK512>
+template<int KC, int NG>
 inline void mma_32x16_k_accum(double *c_tile, const double *a_tile, const double *b_tile)
 {
 #ifdef USE_KUPL_MMA
@@ -312,17 +308,10 @@ inline void mma_32x16_k_accum(double *c_tile, const double *a_tile, const double
     auto tile_store =
         make_tiled_store(Ops<KP36_32x16_F64_STORE>{}, store_atom_shape);
 
-    if constexpr (UseNativeK512 && KC == 512 && NG == 1) {
-        auto mma_atom_shape = make_shape(Int<1>{}, Int<1>{}, Int<1>{});
-        auto tiled_mma =
-            make_tiled_mma(Ops<KP36_32x16x512_F64F64F64>{}, mma_atom_shape);
-        mma(tiled_mma, tensor_c, tensor_a, tensor_b, tensor_c);
-    } else {
-        auto mma_atom_shape = make_shape(Int<1>{}, Int<NG>{}, Int<KC>{});
-        auto tiled_mma =
-            make_tiled_mma(Ops<KP36_32x16x1_F64F64F64>{}, mma_atom_shape);
-        mma(tiled_mma, tensor_c, tensor_a, tensor_b, tensor_c);
-    }
+    auto mma_atom_shape = make_shape(Int<1>{}, Int<NG>{}, Int<KC>{});
+    auto tiled_mma =
+        make_tiled_mma(Ops<KP36_32x16x1_F64F64F64>{}, mma_atom_shape);
+    mma(tiled_mma, tensor_c, tensor_a, tensor_b, tensor_c);
     store(tile_store, tensor_c);
 #else
     for (int k = 0; k < KC; ++k) {
@@ -341,20 +330,10 @@ inline void mma_32x16_k_accum(double *c_tile, const double *a_tile, const double
 inline void mma_32x16_runtime_k_accum(double *c_tile, const double *a_tile,
                                       const double *b_tile, int kc)
 {
-    if (kc == 1024) {
-        mma_32x16_k_accum<1024, MMA_N_GROUP, false>(c_tile, a_tile, b_tile);
-    } else if (kc == 904) {
-        mma_32x16_k_accum<904, MMA_N_GROUP, false>(c_tile, a_tile, b_tile);
-    } else if (kc == 768) {
-        mma_32x16_k_accum<768, MMA_N_GROUP, false>(c_tile, a_tile, b_tile);
-    } else if (kc == 512) {
-        mma_32x16_k_accum<512, MMA_N_GROUP, false>(c_tile, a_tile, b_tile);
-    } else if (kc == 392) {
-        mma_32x16_k_accum<392, MMA_N_GROUP, false>(c_tile, a_tile, b_tile);
-    } else if (kc == 256) {
-        mma_32x16_k_accum<256, MMA_N_GROUP, false>(c_tile, a_tile, b_tile);
-    } else if (kc == 136) {
-        mma_32x16_k_accum<136, MMA_N_GROUP, false>(c_tile, a_tile, b_tile);
+    if (kc == 128) {
+        mma_32x16_k_accum<128, MMA_N_GROUP>(c_tile, a_tile, b_tile);
+    } else if (kc == 8) {
+        mma_32x16_k_accum<8, MMA_N_GROUP>(c_tile, a_tile, b_tile);
     } else {
         for (int k = 0; k < kc; ++k) {
             const double *a_col = a_tile + k * MMA_M;
@@ -380,11 +359,7 @@ inline void mma_32x16_runtime_k_accum_case2(double *c_tile,
                                             const double *a_tile,
                                             const double *b_tile, int kc)
 {
-    if (USE_NATIVE_K512_OPS_CASE2 && MMA_K_MAIN == 512 && kc == 512) {
-        mma_32x16_k_accum<512, MMA_N_GROUP, true>(c_tile, a_tile, b_tile);
-    } else {
-        mma_32x16_runtime_k_accum(c_tile, a_tile, b_tile, kc);
-    }
+    mma_32x16_runtime_k_accum(c_tile, a_tile, b_tile, kc);
 }
 
 inline void pack_a_qr_colmajor(const double *A, double *a_tile,
