@@ -1,16 +1,14 @@
-// tensor_contraction_mma (test3.cpp)
-// Merged path:
-//   - From test2: profiling, A-prepack overlapped with first-panel Ibcast
-//   - From test: panel-level B_packed, QB_GROUP reuse, atomic tile schedule
-//                with master MPI_Test progress, case2 direct C accumulation
+// test3.cpp — KUPL MMA + panel MPI_Ibcast (no phase profiling).
+// Official timing only: Barrier -> MPI_Wtime -> C alloc/zero + contract +
+// Barrier -> MPI_Wtime -> GFLOPS.
 //
-// Bcast modes (-DBCAST_MODE=0|1|2), see macros below. Goal: cut exposed Bcast.
-// HBM: -DUSE_HBM -DHBM_OFFSET=16 -lnuma; local HBM = cpu_numa + HBM_OFFSET.
+// PERF=1 skips reference check (compile -DPERF=1, or env/arg PERF=1 / --perf).
+// HBM: -DUSE_HBM -DHBM_OFFSET=16 -lnuma
 
 #include <mpi.h>
 #include <algorithm>
-#include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
@@ -29,6 +27,27 @@ using namespace kupl::tensor;
 #endif
 
 using namespace std;
+
+#ifndef PERF
+#define PERF 0
+#endif
+
+// Runtime override: --perf / PERF=1 sets g_perf=1 (skips reference check).
+static int g_perf = PERF;
+
+static bool want_perf_mode(int argc, char **argv)
+{
+    const char *env = getenv("PERF");
+    if (env != nullptr && strcmp(env, "1") == 0) {
+        return true;
+    }
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--perf") == 0 || strcmp(argv[i], "PERF=1") == 0) {
+            return true;
+        }
+    }
+    return PERF != 0;
+}
 
 // ---------------------------------------------------------------------------
 // High-Bandwidth Memory allocator (opt-in via -DUSE_HBM).
@@ -132,16 +151,9 @@ constexpr int MMA_K_MAIN = 512;
 constexpr int QB_GROUP = 4; // reuse packed B across this many q tiles
 
 // Broadcast prefetch depth: number of B panel buffers kept in flight.
-// The profile shows both cases are bound by the exposed B broadcast
-// (compute region wall >> per-thread MMA). Double buffering (=2) only keeps
-// one Ibcast in flight during a panel's compute, which cannot hide the
-// broadcast when compute is small (esp. Case2). A deeper pipeline posts
-// several Ibcasts concurrently so the collective bandwidth stays saturated
-// and more of the broadcast overlaps compute. Tune per memory budget:
+// Tune per memory budget:
 //   non-root buffer memory = PREFETCH_DEPTH * panel_size
 //   Case1 panel = s*r*8 = 400 MB;  Case2 panel = r*s*8 = 160 MB.
-// PREFETCH_DEPTH remains a compatibility default; sweep scripts can override
-// PREFETCH_DEPTH_CASE1 / PREFETCH_DEPTH_CASE2 independently.
 #ifndef PREFETCH_DEPTH
 #define PREFETCH_DEPTH 4
 #endif
@@ -162,224 +174,7 @@ constexpr int QB_GROUP = 4; // reuse packed B across this many q tiles
 #error "CASE2_PANEL_ORDER must be 0 (ti-major) or 1 (pi-major)"
 #endif
 
-// Broadcast strategy (single-node 8-rank; tune with run_hmpi.sh MODE=):
-//   0: panel MPI_Ibcast pipeline (default; deep prefetch)
-//   1: one full-B MPI_Ibcast into local HBM, then pure compute (no panel Wait)
-//   2: MPI_Win_allocate_shared holds one B; MPI_Bcast on SHM ptr; each panel
-//      omp-copied into local HBM before pack (no remote-NUMA MMA)
-#ifndef BCAST_MODE
-#define BCAST_MODE 0
-#endif
-#if BCAST_MODE < 0 || BCAST_MODE > 2
-#error "BCAST_MODE must be 0, 1, or 2"
-#endif
-
-// Mode 0 only: split each panel into N contiguous Ibcasts (Waitall). 1 = off.
-#ifndef BCAST_CHUNKS
-#define BCAST_CHUNKS 1
-#endif
-#if BCAST_CHUNKS < 1
-#error "BCAST_CHUNKS must be >= 1"
-#endif
-
-// First-touch B receive buffers before Ibcast (avoids page faults in UCG/CMA).
-#ifndef TOUCH_B_PANELS
-#define TOUCH_B_PANELS 1
-#endif
-
-#ifndef TC_PROFILE
-#define TC_PROFILE 1
-#endif
-
-// Touch every page so CMA/UCG does not fault during the first Bcast.
-inline void touch_doubles(double *p, size_t n)
-{
-    if (p == nullptr || n == 0) {
-        return;
-    }
-    constexpr size_t kStride = 4096 / sizeof(double);
-#pragma omp parallel for schedule(static)
-    for (long long i = 0; i < static_cast<long long>(n); i += kStride) {
-        p[static_cast<size_t>(i)] = 0.0;
-    }
-    p[n - 1] = 0.0;
-}
-
-// Node-shared B window (BCAST_MODE==2). Rank 0 of the shared comm owns memory.
-struct SharedBWindow {
-    MPI_Comm node_comm = MPI_COMM_NULL;
-    MPI_Win win = MPI_WIN_NULL;
-    double *base = nullptr;
-    int node_rank = -1;
-
-    void init(MPI_Comm comm, size_t nelems)
-    {
-        MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, 0, MPI_INFO_NULL,
-                            &node_comm);
-        MPI_Comm_rank(node_comm, &node_rank);
-        const MPI_Aint bytes =
-            (node_rank == 0) ? static_cast<MPI_Aint>(nelems * sizeof(double))
-                             : static_cast<MPI_Aint>(0);
-        double *local = nullptr;
-        MPI_Win_allocate_shared(bytes, static_cast<int>(sizeof(double)),
-                                MPI_INFO_NULL, node_comm, &local, &win);
-        MPI_Aint qbytes = 0;
-        int qdisp = 0;
-        void *qbase = nullptr;
-        MPI_Win_shared_query(win, 0, &qbytes, &qdisp, &qbase);
-        base = static_cast<double *>(qbase);
-    }
-
-    void destroy()
-    {
-        if (win != MPI_WIN_NULL) {
-            MPI_Win_free(&win);
-            win = MPI_WIN_NULL;
-        }
-        if (node_comm != MPI_COMM_NULL) {
-            MPI_Comm_free(&node_comm);
-            node_comm = MPI_COMM_NULL;
-        }
-        base = nullptr;
-    }
-};
-
-inline void omp_copy_doubles(double *dst, const double *src, size_t n)
-{
-#pragma omp parallel for schedule(static)
-    for (long long i = 0; i < static_cast<long long>(n); ++i) {
-        dst[static_cast<size_t>(i)] = src[static_cast<size_t>(i)];
-    }
-}
-
-enum ProfilePhase {
-    PROFILE_C_LOCAL_ALLOC_ZERO = 0,
-    PROFILE_B_BUFFER_ALLOC,
-    PROFILE_MPI_BCAST,
-    PROFILE_A_PREPACK,
-    PROFILE_THREAD_SCRATCH_ALLOC,
-    PROFILE_C_BLOCK_ZERO,
-    PROFILE_C_TILE_ZERO,
-    PROFILE_B_PACK,
-    PROFILE_C_LOAD,
-    PROFILE_MMA,
-    PROFILE_C_STORE,
-    PROFILE_TAIL,
-    PROFILE_COMPUTE_REGION,
-    PROFILE_TENSOR_CONTRACT,
-    PROFILE_FINAL_BARRIER_WAIT,
-    PROFILE_COUNT
-};
-
-struct ProfileStats {
-    double value[PROFILE_COUNT] = {};
-};
-
-inline double profile_seconds()
-{
-    using clock = chrono::steady_clock;
-    return chrono::duration<double>(clock::now().time_since_epoch()).count();
-}
-
-inline double profile_mark(ProfileStats *profile)
-{
-    return (profile != nullptr) ? profile_seconds() : 0.0;
-}
-
-inline double profile_elapsed(ProfileStats *profile, double start)
-{
-    return (profile != nullptr) ? (profile_seconds() - start) : 0.0;
-}
-
-inline void profile_add(ProfileStats *profile, ProfilePhase phase, double seconds)
-{
-    if (profile != nullptr) {
-        profile->value[phase] += seconds;
-    }
-}
-
-inline void profile_max(ProfileStats *profile, ProfilePhase phase, double seconds)
-{
-    if (profile != nullptr && profile->value[phase] < seconds) {
-        profile->value[phase] = seconds;
-    }
-}
-
-void print_profile(const char *case_name, const char *contract_name,
-                   const ProfileStats &local_profile, double local_timed_total,
-                   MPI_Comm comm)
-{
-    int rank;
-    MPI_Comm_rank(comm, &rank);
-
-    ProfileStats max_profile;
-    double max_timed_total = 0.0;
-    MPI_Reduce(local_profile.value, max_profile.value, PROFILE_COUNT, MPI_DOUBLE,
-               MPI_MAX, 0, comm);
-    MPI_Reduce(&local_timed_total, &max_timed_total, 1, MPI_DOUBLE,
-               MPI_MAX, 0, comm);
-
-    if (rank != 0) {
-        return;
-    }
-
-    ios::fmtflags old_flags = cout.flags();
-    streamsize old_precision = cout.precision();
-    cout << fixed << setprecision(6);
-
-    double critical_path =
-        max_profile.value[PROFILE_C_LOCAL_ALLOC_ZERO] +
-        max_profile.value[PROFILE_TENSOR_CONTRACT] +
-        max_profile.value[PROFILE_FINAL_BARRIER_WAIT];
-
-    double inner_max_thread_sum =
-        max_profile.value[PROFILE_THREAD_SCRATCH_ALLOC] +
-        max_profile.value[PROFILE_C_BLOCK_ZERO] +
-        max_profile.value[PROFILE_C_TILE_ZERO] +
-        max_profile.value[PROFILE_B_PACK] +
-        max_profile.value[PROFILE_C_LOAD] +
-        max_profile.value[PROFILE_MMA] +
-        max_profile.value[PROFILE_C_STORE];
-
-    cout << case_name << " profile max seconds:" << endl;
-    cout << "  C_local alloc+zero: "
-         << max_profile.value[PROFILE_C_LOCAL_ALLOC_ZERO] << endl;
-    cout << "  " << contract_name << " total: "
-         << max_profile.value[PROFILE_TENSOR_CONTRACT] << endl;
-    cout << "  B_buffer alloc: "
-         << max_profile.value[PROFILE_B_BUFFER_ALLOC] << endl;
-    cout << "  MPI_Bcast: "
-         << max_profile.value[PROFILE_MPI_BCAST] << endl;
-    cout << "  A prepack: "
-         << max_profile.value[PROFILE_A_PREPACK] << endl;
-    cout << "  compute region wall: "
-         << max_profile.value[PROFILE_COMPUTE_REGION] << endl;
-    cout << "  tail: "
-         << max_profile.value[PROFILE_TAIL] << endl;
-    cout << "  thread scratch alloc max-thread: "
-         << max_profile.value[PROFILE_THREAD_SCRATCH_ALLOC] << endl;
-    cout << "  C block zero max-thread: "
-         << max_profile.value[PROFILE_C_BLOCK_ZERO] << endl;
-    cout << "  C tile zero max-thread: "
-         << max_profile.value[PROFILE_C_TILE_ZERO] << endl;
-    cout << "  B pack max-thread: "
-         << max_profile.value[PROFILE_B_PACK] << endl;
-    cout << "  C load max-thread: "
-         << max_profile.value[PROFILE_C_LOAD] << endl;
-    cout << "  MMA max-thread: "
-         << max_profile.value[PROFILE_MMA] << endl;
-    cout << "  C store max-thread: "
-         << max_profile.value[PROFILE_C_STORE] << endl;
-    cout << "  final barrier wait: "
-         << max_profile.value[PROFILE_FINAL_BARRIER_WAIT] << endl;
-    cout << "  timed total max: " << max_timed_total << endl;
-    cout << "  critical path approx: " << critical_path << endl;
-    cout << "  inner max-thread sum: " << inner_max_thread_sum << endl;
-
-    cout.flags(old_flags);
-    cout.precision(old_precision);
-}
-
+#if !PERF
 double check_relative_error(const double *result, const double *reference,
                             size_t n, double tol, int num_report)
 {
@@ -408,6 +203,8 @@ double check_relative_error(const VecA &result, const VecB &reference,
     return check_relative_error(result.data(), reference.data(),
                                 result.size(), tol, num_report);
 }
+
+#endif // !PERF
 
 vector<double> generate_tensor(size_t n, int seed = 12345)
 {
@@ -644,10 +441,8 @@ void tail_case2(const double *A_local, const double *B_local, double *C_local,
 
 void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
                        vector<double>& C_local, MPI_Comm comm,
-                       int p, int q, int r, int s,
-                       ProfileStats *profile = nullptr)
+                       int p, int q, int r, int s)
 {
-    double contract_start = profile_mark(profile);
     int rank;
     MPI_Comm_rank(comm, &rank);
 
@@ -664,201 +459,50 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
     const size_t b_block_stride = static_cast<size_t>(MMA_K_MAIN) * MMA_N;
 
     const int nbuf = min(PREFETCH_DEPTH_CASE1, max(panel_count, 1));
-    const size_t b_full_nelems =
-        static_cast<size_t>(panel_count) * panel_size;
-    const int nchunks = (BCAST_MODE == 0) ? BCAST_CHUNKS : 1;
-
-    // Alloc inside timed region (official timer includes B buffer alloc).
-    double phase_start = profile_mark(profile);
-    DVec A_packed;
-    DVec B_packed(static_cast<size_t>(num_sb) * num_k_blocks *
-                  b_block_stride);
-    vector<DVec> B_panels;
-    DVec B_full_local;
-    DVec B_shm_local; // mode 2: HBM panel scratch (avoid remote-NUMA pack/MMA)
-    SharedBWindow shm_b;
-    double *B_full_ptr = nullptr; // mode 1: contiguous local/full B
-
-#if BCAST_MODE == 0
+    // B buffer alloc stays inside timed region (permanent rules).
+    vector<DVec> B_panels(rank != 0 ? nbuf : 0);
     if (rank != 0) {
-        B_panels.resize(nbuf);
         for (int j = 0; j < nbuf; ++j) {
             B_panels[j].resize(panel_size);
-#if TOUCH_B_PANELS
-            touch_doubles(B_panels[j].data(), panel_size);
-#endif
         }
     }
-#elif BCAST_MODE == 1
-    if (rank == 0) {
-        B_full_ptr = B_rank0.data();
-    } else {
-        B_full_local.resize(b_full_nelems);
-#if TOUCH_B_PANELS
-        touch_doubles(B_full_local.data(), b_full_nelems);
-#endif
-        B_full_ptr = B_full_local.data();
-    }
-#elif BCAST_MODE == 2
-    shm_b.init(comm, b_full_nelems);
-    B_shm_local.resize(panel_size);
-#if TOUCH_B_PANELS
-    touch_doubles(B_shm_local.data(), panel_size);
-#endif
-    if (rank == 0) {
-        omp_copy_doubles(shm_b.base, B_rank0.data(), b_full_nelems);
-    }
-#endif
-    profile_add(profile, PROFILE_B_BUFFER_ALLOC,
-                profile_elapsed(profile, phase_start));
+    DVec A_packed;
+    DVec B_packed(static_cast<size_t>(num_sb) * num_k_blocks *
+                            b_block_stride);
 
-    vector<MPI_Request> panel_req(
-        static_cast<size_t>(nbuf) * static_cast<size_t>(nchunks),
-        MPI_REQUEST_NULL);
-    MPI_Request full_req = MPI_REQUEST_NULL;
+    vector<MPI_Request> panel_req(nbuf, MPI_REQUEST_NULL);
 
     auto panel_buffer = [&](int panel) -> double * {
-#if BCAST_MODE == 1
-        return B_full_ptr + static_cast<size_t>(panel) * panel_size;
-#elif BCAST_MODE == 2
-        (void)panel;
-        return B_shm_local.data();
-#else
         if (rank == 0) {
             return B_rank0.data() + static_cast<size_t>(panel) * panel_size;
         }
         return B_panels[panel % nbuf].data();
-#endif
     };
 
     auto post_panel = [&](int panel) {
-#if BCAST_MODE != 0
-        (void)panel;
-#else
-        double post_start = profile_mark(profile);
-        double *buf = panel_buffer(panel);
-        const int slot = panel % nbuf;
-        if (nchunks == 1) {
-            MPI_Ibcast(buf, panel_size, MPI_DOUBLE, 0, comm,
-                       &panel_req[slot]);
-        } else {
-            const size_t chunk =
-                (panel_size + static_cast<size_t>(nchunks) - 1) /
-                static_cast<size_t>(nchunks);
-            for (int c = 0; c < nchunks; ++c) {
-                const size_t off = static_cast<size_t>(c) * chunk;
-                MPI_Request *rq = &panel_req[slot * nchunks + c];
-                if (off >= panel_size) {
-                    *rq = MPI_REQUEST_NULL;
-                    continue;
-                }
-                const size_t n = min(chunk, panel_size - off);
-                MPI_Ibcast(buf + off, static_cast<int>(n), MPI_DOUBLE, 0,
-                           comm, rq);
-            }
-        }
-        profile_add(profile, PROFILE_MPI_BCAST,
-                    profile_elapsed(profile, post_start));
-#endif
+        MPI_Ibcast(panel_buffer(panel), panel_size, MPI_DOUBLE, 0, comm,
+                   &panel_req[panel % nbuf]);
     };
 
-    auto wait_panel_slot = [&](int slot) {
-#if BCAST_MODE != 0
-        (void)slot;
-#else
-        if (nchunks == 1) {
-            MPI_Wait(&panel_req[slot], MPI_STATUS_IGNORE);
-        } else {
-            MPI_Waitall(nchunks, &panel_req[static_cast<size_t>(slot) * nchunks],
-                        MPI_STATUSES_IGNORE);
-        }
-#endif
-    };
-
-    auto progress_ibcasts = [&]() {
-#if BCAST_MODE == 0
-        int fl;
-        for (size_t j = 0; j < panel_req.size(); ++j) {
-            if (panel_req[j] != MPI_REQUEST_NULL) {
-                MPI_Test(&panel_req[j], &fl, MPI_STATUS_IGNORE);
-            }
-        }
-#elif BCAST_MODE == 1
-        if (full_req != MPI_REQUEST_NULL) {
-            int fl;
-            MPI_Test(&full_req, &fl, MPI_STATUS_IGNORE);
-        }
-#else
-        // mode 2: no in-flight panel requests during compute
-#endif
-    };
-
-#if BCAST_MODE == 0
+    // Prime the pipeline: post the first nbuf panels so several Ibcasts run
+    // concurrently (deep prefetch) instead of just double buffering.
     for (int j = 0; j < nbuf && j < panel_count; ++j) {
         post_panel(j);
     }
-#elif BCAST_MODE == 1
-    {
-        double post_start = profile_mark(profile);
-        MPI_Ibcast(B_full_ptr, static_cast<int>(b_full_nelems), MPI_DOUBLE, 0,
-                   comm, &full_req);
-        profile_add(profile, PROFILE_MPI_BCAST,
-                    profile_elapsed(profile, post_start));
-    }
-#elif BCAST_MODE == 2
-    {
-        // All ranks pass the shared mapping; HMPI/UCG may turn this into a
-        // visibility sync when data is already in SHM after rank0 publish.
-        double post_start = profile_mark(profile);
-        MPI_Ibcast(shm_b.base, static_cast<int>(b_full_nelems), MPI_DOUBLE, 0,
-                   comm, &full_req);
-        profile_add(profile, PROFILE_MPI_BCAST,
-                    profile_elapsed(profile, post_start));
-    }
-#endif
 
-    // Overlap primed Ibcast(s) with A prepack.
-    phase_start = profile_mark(profile);
+    // Overlap the primed Ibcasts with A prepack (kept from test2).
     prepack_a_padded(A_local.data(), A_packed, p, q, r, q_mma);
-    profile_add(profile, PROFILE_A_PREPACK,
-                profile_elapsed(profile, phase_start));
-
-#if BCAST_MODE == 1 || BCAST_MODE == 2
-    phase_start = profile_mark(profile);
-    MPI_Wait(&full_req, MPI_STATUS_IGNORE);
-    full_req = MPI_REQUEST_NULL;
-    profile_add(profile, PROFILE_MPI_BCAST,
-                profile_elapsed(profile, phase_start));
-#if BCAST_MODE == 2
-    MPI_Win_sync(shm_b.win);
-#endif
-#endif
 
     for (int pi = 0; pi < panel_count; ++pi) {
         const int slot = pi % nbuf;
 
-#if BCAST_MODE == 0
-        phase_start = profile_mark(profile);
-        wait_panel_slot(slot);
-        profile_add(profile, PROFILE_MPI_BCAST,
-                    profile_elapsed(profile, phase_start));
-#endif
-
-#if BCAST_MODE == 2
-        phase_start = profile_mark(profile);
-        omp_copy_doubles(B_shm_local.data(),
-                         shm_b.base + static_cast<size_t>(pi) * panel_size,
-                         panel_size);
-        profile_add(profile, PROFILE_MPI_BCAST,
-                    profile_elapsed(profile, phase_start));
-#endif
+        MPI_Wait(&panel_req[slot], MPI_STATUS_IGNORE);
 
         const double *B_p = panel_buffer(pi);
         const bool first = (pi == 0);
 
         // Panel-level B prepack once (from test.cpp): avoid re-packing B
         // for every qb_group (~num_qbg× redundancy removed).
-        phase_start = profile_mark(profile);
         #pragma omp parallel for collapse(2) schedule(static)
         for (int sb_idx = 0; sb_idx < num_sb; ++sb_idx) {
             for (int kb_idx = 0; kb_idx < num_k_blocks; ++kb_idx) {
@@ -872,29 +516,13 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
                     r, sb_idx * MMA_N, kb, kc);
             }
         }
-        profile_add(profile, PROFILE_B_PACK,
-                    profile_elapsed(profile, phase_start));
-
-        phase_start = profile_mark(profile);
-        double region_scratch_alloc = 0.0;
-        double region_c_tile_zero = 0.0;
-        double region_c_load = 0.0;
-        double region_mma = 0.0;
-        double region_c_store = 0.0;
 
         int shared_next = 0;
         #pragma omp parallel
         {
             const bool is_master = (omp_get_thread_num() == 0);
-            double local_scratch_alloc = 0.0;
-            double local_c_tile_zero = 0.0;
-            double local_c_load = 0.0;
-            double local_mma = 0.0;
-            double local_c_store = 0.0;
 
-            double scratch_start = profile_mark(profile);
             vector<double> c_tiles(QB_GROUP * MMA_M * MMA_N);
-            local_scratch_alloc += profile_elapsed(profile, scratch_start);
 
             while (true) {
                 int idx;
@@ -904,16 +532,21 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
                     break;
                 }
 
-                // Master drives progress on in-flight Bcasts during MMA.
+                // Master drives progress on ALL in-flight prefetched panels
+                // so the deep broadcast pipeline keeps advancing during MMA.
                 if (is_master) {
-                    progress_ibcasts();
+                    int fl;
+                    for (int j = 0; j < nbuf; ++j) {
+                        if (panel_req[j] != MPI_REQUEST_NULL) {
+                            MPI_Test(&panel_req[j], &fl, MPI_STATUS_IGNORE);
+                        }
+                    }
                 }
 
                 const int qb_group = (idx / num_sb) * q_group_step;
                 const int sb_idx = idx % num_sb;
                 const int sb = sb_idx * MMA_N;
 
-                double inner_start = profile_mark(profile);
                 for (int g = 0; g < QB_GROUP; ++g) {
                     const int qb = qb_group + g * MMA_M;
                     if (qb >= q_mma) {
@@ -922,10 +555,8 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
                     memset(c_tiles.data() + g * MMA_M * MMA_N, 0,
                            sizeof(double) * MMA_M * MMA_N);
                 }
-                local_c_tile_zero += profile_elapsed(profile, inner_start);
 
                 if (!first) {
-                    inner_start = profile_mark(profile);
                     for (int g = 0; g < QB_GROUP; ++g) {
                         const int qb = qb_group + g * MMA_M;
                         if (qb >= q_mma) {
@@ -940,7 +571,6 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
                                    sizeof(double) * MMA_N);
                         }
                     }
-                    local_c_load += profile_elapsed(profile, inner_start);
                 }
 
                 for (int kb_idx = 0; kb_idx < num_k_blocks; ++kb_idx) {
@@ -959,15 +589,12 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
                         const double *a_tile = A_packed.data() +
                             packed_a_offset(pi, kb_idx, qb_idx,
                                             num_k_blocks, num_q_blocks);
-                        inner_start = profile_mark(profile);
                         mma_32x16_runtime_k_accum(
                             c_tiles.data() + g * MMA_M * MMA_N,
                             a_tile, b_tile, kc);
-                        local_mma += profile_elapsed(profile, inner_start);
                     }
                 }
 
-                inner_start = profile_mark(profile);
                 for (int g = 0; g < QB_GROUP; ++g) {
                     const int qb = qb_group + g * MMA_M;
                     if (qb >= q_mma) {
@@ -981,39 +608,17 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
                                ct + m * MMA_N, sizeof(double) * MMA_N);
                     }
                 }
-                local_c_store += profile_elapsed(profile, inner_start);
             }
 
-            #pragma omp critical(profile_case1_ibcast)
-            {
-                region_scratch_alloc =
-                    max(region_scratch_alloc, local_scratch_alloc);
-                region_c_tile_zero =
-                    max(region_c_tile_zero, local_c_tile_zero);
-                region_c_load = max(region_c_load, local_c_load);
-                region_mma = max(region_mma, local_mma);
-                region_c_store = max(region_c_store, local_c_store);
-            }
         }
 
-        profile_add(profile, PROFILE_COMPUTE_REGION,
-                    profile_elapsed(profile, phase_start));
-        profile_add(profile, PROFILE_THREAD_SCRATCH_ALLOC,
-                    region_scratch_alloc);
-        profile_add(profile, PROFILE_C_TILE_ZERO, region_c_tile_zero);
-        profile_add(profile, PROFILE_C_LOAD, region_c_load);
-        profile_add(profile, PROFILE_MMA, region_mma);
-        profile_add(profile, PROFILE_C_STORE, region_c_store);
-
-#if BCAST_MODE == 0
-        // Refill this slot with panel pi+nbuf (buffer free) to keep pipeline full.
+        // Refill this slot with panel pi+nbuf (its buffer is now free) to keep
+        // the prefetch pipeline full. Reads of B_p above are already done.
         if (pi + nbuf < panel_count) {
             post_panel(pi + nbuf);
         }
-#endif
 
         if (s_mma < s) {
-            phase_start = profile_mark(profile);
             #pragma omp parallel for collapse(2) schedule(static)
             for (int qi = 0; qi < q; ++qi) {
                 for (int si = s_mma; si < s; ++si) {
@@ -1034,25 +639,15 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
                     }
                 }
             }
-            profile_add(profile, PROFILE_TAIL,
-                        profile_elapsed(profile, phase_start));
         }
     }
 
-#if BCAST_MODE == 2
-    shm_b.destroy();
-#endif
-
-    profile_add(profile, PROFILE_TENSOR_CONTRACT,
-                profile_elapsed(profile, contract_start));
 }
 
 void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
                        vector<double> &C_local, MPI_Comm comm,
-                       int p, int q, int r, int s, int t,
-                       ProfileStats *profile = nullptr)
+                       int p, int q, int r, int s, int t)
 {
-    double contract_start = profile_mark(profile);
     int rank;
     MPI_Comm_rank(comm, &rank);
 
@@ -1069,69 +664,20 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
     const size_t b_block_stride = static_cast<size_t>(MMA_K_MAIN) * MMA_N;
 
     const int nbuf = min(PREFETCH_DEPTH_CASE2, max(panel_count, 1));
-    const size_t b_full_nelems =
-        static_cast<size_t>(panel_count) * panel_size;
-    const int nchunks = (BCAST_MODE == 0) ? BCAST_CHUNKS : 1;
-
-    // Alloc inside timed region (official timer includes B buffer alloc).
-    double phase_start = profile_mark(profile);
+    // B buffer alloc stays inside timed region (permanent rules).
     DVec A_packed;
-    DVec B_packed(static_cast<size_t>(num_sb) * num_k_blocks *
-                  b_block_stride);
-    vector<DVec> B_panels;
-    DVec B_full_local;
-    DVec B_shm_local;
-    SharedBWindow shm_b;
-    double *B_full_ptr = nullptr;
-
-#if BCAST_MODE == 0
+    vector<DVec> B_panels(rank != 0 ? nbuf : 0);
     if (rank != 0) {
-        B_panels.resize(nbuf);
         for (int j = 0; j < nbuf; ++j) {
             B_panels[j].resize(panel_size);
-#if TOUCH_B_PANELS
-            touch_doubles(B_panels[j].data(), panel_size);
-#endif
         }
     }
-#elif BCAST_MODE == 1
-    if (rank == 0) {
-        B_full_ptr = B_rank0.data();
-    } else {
-        B_full_local.resize(b_full_nelems);
-#if TOUCH_B_PANELS
-        touch_doubles(B_full_local.data(), b_full_nelems);
-#endif
-        B_full_ptr = B_full_local.data();
-    }
-#elif BCAST_MODE == 2
-    shm_b.init(comm, b_full_nelems);
-    B_shm_local.resize(panel_size);
-#if TOUCH_B_PANELS
-    touch_doubles(B_shm_local.data(), panel_size);
-#endif
-    if (rank == 0) {
-        omp_copy_doubles(shm_b.base, B_rank0.data(), b_full_nelems);
-    }
-#endif
-    profile_add(profile, PROFILE_B_BUFFER_ALLOC,
-                profile_elapsed(profile, phase_start));
+    DVec B_packed(static_cast<size_t>(num_sb) * num_k_blocks *
+                            b_block_stride);
 
-    vector<MPI_Request> panel_req(
-        static_cast<size_t>(nbuf) * static_cast<size_t>(nchunks),
-        MPI_REQUEST_NULL);
-    MPI_Request full_req = MPI_REQUEST_NULL;
+    vector<MPI_Request> panel_req(nbuf, MPI_REQUEST_NULL);
 
     auto panel_buffer = [&](int panel_seq) -> double * {
-#if BCAST_MODE == 1
-        const int physical_panel =
-            case2_physical_panel_index(panel_seq, p, t);
-        return B_full_ptr +
-               static_cast<size_t>(physical_panel) * panel_size;
-#elif BCAST_MODE == 2
-        (void)panel_seq;
-        return B_shm_local.data();
-#else
         if (rank == 0) {
             const int physical_panel =
                 case2_physical_panel_index(panel_seq, p, t);
@@ -1139,130 +685,24 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
                    static_cast<size_t>(physical_panel) * panel_size;
         }
         return B_panels[panel_seq % nbuf].data();
-#endif
     };
 
     auto post_panel = [&](int panel_seq) {
-#if BCAST_MODE != 0
-        (void)panel_seq;
-#else
-        double post_start = profile_mark(profile);
-        double *buf = panel_buffer(panel_seq);
-        const int slot = panel_seq % nbuf;
-        if (nchunks == 1) {
-            MPI_Ibcast(buf, panel_size, MPI_DOUBLE, 0, comm,
-                       &panel_req[slot]);
-        } else {
-            const size_t chunk =
-                (panel_size + static_cast<size_t>(nchunks) - 1) /
-                static_cast<size_t>(nchunks);
-            for (int c = 0; c < nchunks; ++c) {
-                const size_t off = static_cast<size_t>(c) * chunk;
-                MPI_Request *rq = &panel_req[slot * nchunks + c];
-                if (off >= panel_size) {
-                    *rq = MPI_REQUEST_NULL;
-                    continue;
-                }
-                const size_t n = min(chunk, panel_size - off);
-                MPI_Ibcast(buf + off, static_cast<int>(n), MPI_DOUBLE, 0,
-                           comm, rq);
-            }
-        }
-        profile_add(profile, PROFILE_MPI_BCAST,
-                    profile_elapsed(profile, post_start));
-#endif
+        MPI_Ibcast(panel_buffer(panel_seq), panel_size, MPI_DOUBLE, 0, comm,
+                   &panel_req[panel_seq % nbuf]);
     };
 
-    auto wait_panel_slot = [&](int slot) {
-#if BCAST_MODE != 0
-        (void)slot;
-#else
-        if (nchunks == 1) {
-            MPI_Wait(&panel_req[slot], MPI_STATUS_IGNORE);
-        } else {
-            MPI_Waitall(nchunks, &panel_req[static_cast<size_t>(slot) * nchunks],
-                        MPI_STATUSES_IGNORE);
-        }
-#endif
-    };
-
-    auto progress_ibcasts = [&]() {
-#if BCAST_MODE == 0
-        int fl;
-        for (size_t j = 0; j < panel_req.size(); ++j) {
-            if (panel_req[j] != MPI_REQUEST_NULL) {
-                MPI_Test(&panel_req[j], &fl, MPI_STATUS_IGNORE);
-            }
-        }
-#elif BCAST_MODE == 1
-        if (full_req != MPI_REQUEST_NULL) {
-            int fl;
-            MPI_Test(&full_req, &fl, MPI_STATUS_IGNORE);
-        }
-#endif
-    };
-
-#if BCAST_MODE == 0
+    // Prime the pipeline: several Ibcasts in flight (deep prefetch).
     for (int j = 0; j < nbuf && j < panel_count; ++j) {
         post_panel(j);
     }
-#elif BCAST_MODE == 1
-    {
-        double post_start = profile_mark(profile);
-        MPI_Ibcast(B_full_ptr, static_cast<int>(b_full_nelems), MPI_DOUBLE, 0,
-                   comm, &full_req);
-        profile_add(profile, PROFILE_MPI_BCAST,
-                    profile_elapsed(profile, post_start));
-    }
-#elif BCAST_MODE == 2
-    {
-        double post_start = profile_mark(profile);
-        MPI_Ibcast(shm_b.base, static_cast<int>(b_full_nelems), MPI_DOUBLE, 0,
-                   comm, &full_req);
-        profile_add(profile, PROFILE_MPI_BCAST,
-                    profile_elapsed(profile, post_start));
-    }
-#endif
 
-    phase_start = profile_mark(profile);
     prepack_a_padded(A_local.data(), A_packed, p, q, r, q_mma);
-    profile_add(profile, PROFILE_A_PREPACK,
-                profile_elapsed(profile, phase_start));
-
-#if BCAST_MODE == 1 || BCAST_MODE == 2
-    phase_start = profile_mark(profile);
-    MPI_Wait(&full_req, MPI_STATUS_IGNORE);
-    full_req = MPI_REQUEST_NULL;
-    profile_add(profile, PROFILE_MPI_BCAST,
-                profile_elapsed(profile, phase_start));
-#if BCAST_MODE == 2
-    MPI_Win_sync(shm_b.win);
-#endif
-#endif
 
     for (int panel_seq = 0; panel_seq < panel_count; ++panel_seq) {
         const int slot = panel_seq % nbuf;
 
-#if BCAST_MODE == 0
-        phase_start = profile_mark(profile);
-        wait_panel_slot(slot);
-        profile_add(profile, PROFILE_MPI_BCAST,
-                    profile_elapsed(profile, phase_start));
-#endif
-
-#if BCAST_MODE == 2
-        {
-            const int physical_panel =
-                case2_physical_panel_index(panel_seq, p, t);
-            phase_start = profile_mark(profile);
-            omp_copy_doubles(
-                B_shm_local.data(),
-                shm_b.base + static_cast<size_t>(physical_panel) * panel_size,
-                panel_size);
-            profile_add(profile, PROFILE_MPI_BCAST,
-                        profile_elapsed(profile, phase_start));
-        }
-#endif
+        MPI_Wait(&panel_req[slot], MPI_STATUS_IGNORE);
 
         int ti = 0;
         int pi = 0;
@@ -1270,7 +710,6 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
         const double *B_tp = panel_buffer(panel_seq);
         const bool first = (pi == 0);
 
-        phase_start = profile_mark(profile);
         #pragma omp parallel for collapse(2) schedule(static)
         for (int sb_idx = 0; sb_idx < num_sb; ++sb_idx) {
             for (int kb_idx = 0; kb_idx < num_k_blocks; ++kb_idx) {
@@ -1284,29 +723,13 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
                     s, sb_idx * MMA_N, kb, kc);
             }
         }
-        profile_add(profile, PROFILE_B_PACK,
-                    profile_elapsed(profile, phase_start));
-
-        phase_start = profile_mark(profile);
-        double region_scratch_alloc = 0.0;
-        double region_c_tile_zero = 0.0;
-        double region_c_load = 0.0;
-        double region_mma = 0.0;
-        double region_c_store = 0.0;
 
         int shared_next = 0;
         #pragma omp parallel
         {
             const bool is_master = (omp_get_thread_num() == 0);
-            double local_scratch_alloc = 0.0;
-            double local_c_tile_zero = 0.0;
-            double local_c_load = 0.0;
-            double local_mma = 0.0;
-            double local_c_store = 0.0;
 
-            double scratch_start = profile_mark(profile);
             vector<double> c_tiles(QB_GROUP * MMA_M * MMA_N);
-            local_scratch_alloc += profile_elapsed(profile, scratch_start);
 
             while (true) {
                 int idx;
@@ -1316,16 +739,21 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
                     break;
                 }
 
-                // Master drives progress on in-flight Bcasts during MMA.
+                // Master drives progress on ALL in-flight prefetched panels
+                // so the deep broadcast pipeline keeps advancing during MMA.
                 if (is_master) {
-                    progress_ibcasts();
+                    int fl;
+                    for (int j = 0; j < nbuf; ++j) {
+                        if (panel_req[j] != MPI_REQUEST_NULL) {
+                            MPI_Test(&panel_req[j], &fl, MPI_STATUS_IGNORE);
+                        }
+                    }
                 }
 
                 const int qb_group = (idx / num_sb) * q_group_step;
                 const int sb_idx = idx % num_sb;
                 const int sb = sb_idx * MMA_N;
 
-                double inner_start = profile_mark(profile);
                 for (int g = 0; g < QB_GROUP; ++g) {
                     const int qb = qb_group + g * MMA_M;
                     if (qb >= q_mma) {
@@ -1334,10 +762,8 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
                     memset(c_tiles.data() + g * MMA_M * MMA_N, 0,
                            sizeof(double) * MMA_M * MMA_N);
                 }
-                local_c_tile_zero += profile_elapsed(profile, inner_start);
 
                 if (!first) {
-                    inner_start = profile_mark(profile);
                     for (int g = 0; g < QB_GROUP; ++g) {
                         const int qb = qb_group + g * MMA_M;
                         if (qb >= q_mma) {
@@ -1354,7 +780,6 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
                                    sizeof(double) * MMA_N);
                         }
                     }
-                    local_c_load += profile_elapsed(profile, inner_start);
                 }
 
                 for (int kb_idx = 0; kb_idx < num_k_blocks; ++kb_idx) {
@@ -1373,15 +798,12 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
                         const double *a_tile = A_packed.data() +
                             packed_a_offset(pi, kb_idx, qb_idx,
                                             num_k_blocks, num_q_blocks);
-                        inner_start = profile_mark(profile);
                         mma_32x16_runtime_k_accum(
                             c_tiles.data() + g * MMA_M * MMA_N,
                             a_tile, b_tile, kc);
-                        local_mma += profile_elapsed(profile, inner_start);
                     }
                 }
 
-                inner_start = profile_mark(profile);
                 for (int g = 0; g < QB_GROUP; ++g) {
                     const int qb = qb_group + g * MMA_M;
                     if (qb >= q_mma) {
@@ -1396,38 +818,17 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
                                ct + m * MMA_N, sizeof(double) * MMA_N);
                     }
                 }
-                local_c_store += profile_elapsed(profile, inner_start);
             }
 
-            #pragma omp critical(profile_case2_ibcast)
-            {
-                region_scratch_alloc =
-                    max(region_scratch_alloc, local_scratch_alloc);
-                region_c_tile_zero =
-                    max(region_c_tile_zero, local_c_tile_zero);
-                region_c_load = max(region_c_load, local_c_load);
-                region_mma = max(region_mma, local_mma);
-                region_c_store = max(region_c_store, local_c_store);
-            }
         }
 
-        profile_add(profile, PROFILE_COMPUTE_REGION,
-                    profile_elapsed(profile, phase_start));
-        profile_add(profile, PROFILE_THREAD_SCRATCH_ALLOC,
-                    region_scratch_alloc);
-        profile_add(profile, PROFILE_C_TILE_ZERO, region_c_tile_zero);
-        profile_add(profile, PROFILE_C_LOAD, region_c_load);
-        profile_add(profile, PROFILE_MMA, region_mma);
-        profile_add(profile, PROFILE_C_STORE, region_c_store);
-
-#if BCAST_MODE == 0
+        // Refill this slot with panel+nbuf (its buffer is now free) to keep
+        // the prefetch pipeline full. Reads of B_tp above are already done.
         if (panel_seq + nbuf < panel_count) {
             post_panel(panel_seq + nbuf);
         }
-#endif
 
         if (s_mma < s) {
-            phase_start = profile_mark(profile);
             #pragma omp parallel for collapse(2) schedule(static)
             for (int qi = 0; qi < q; ++qi) {
                 for (int si = s_mma; si < s; ++si) {
@@ -1448,19 +849,12 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
                     }
                 }
             }
-            profile_add(profile, PROFILE_TAIL,
-                        profile_elapsed(profile, phase_start));
         }
     }
 
-#if BCAST_MODE == 2
-    shm_b.destroy();
-#endif
-
-    profile_add(profile, PROFILE_TENSOR_CONTRACT,
-                profile_elapsed(profile, contract_start));
 }
 
+#if !PERF
 void reference_tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
                                  vector<double>& C_ref, MPI_Comm comm,
                                  int p, int q, int r, int s)
@@ -1582,6 +976,8 @@ void reference_tensor_contract_2(vector<double> &A_local, vector<double> &B_rank
     tail_case2(A_local.data(), B_local, C_ref.data(), p, q, r, s, t, q_mma, s_mma);
 }
 
+#endif // !PERF
+
 void testcase1(MPI_Comm comm)
 {
     int rank, size;
@@ -1595,13 +991,9 @@ void testcase1(MPI_Comm comm)
         cout << "\nTest Case 1: (" << p << "," << q << "," << r << ") x ("
              << p << "," << s << "," << r << ") -> (" << q << "," << s << ")"
              << endl;
-#if TC_PROFILE
-        cout << "Case1 PREFETCH_DEPTH: " << PREFETCH_DEPTH_CASE1 << endl;
-        cout << "BCAST_MODE: " << BCAST_MODE
-             << " (0=panel Ibcast, 1=full-B Ibcast, 2=SHM+local copy)"
-             << "  BCAST_CHUNKS: " << BCAST_CHUNKS
-             << "  TOUCH_B_PANELS: " << TOUCH_B_PANELS << endl;
-#endif
+        if (g_perf) {
+            cout << "PERF=1 (skip reference check)" << endl;
+        }
     }
 
     vector<double> B_full;
@@ -1612,28 +1004,15 @@ void testcase1(MPI_Comm comm)
     size_t a_local_size = static_cast<size_t>(p) * q_per_proc * r;
     vector<double> A_local = generate_tensor(a_local_size, 12345);
 
-    ProfileStats profile;
-    ProfileStats *profile_ptr = nullptr;
-#if TC_PROFILE
-    profile_ptr = &profile;
-#endif
-
     MPI_Barrier(comm);
     double start_time = MPI_Wtime();
 
     size_t c_local_size = static_cast<size_t>(q_per_proc) * s;
-    double profile_phase_start = profile_mark(profile_ptr);
     vector<double> C_local(c_local_size, 0.0);
-    profile_add(profile_ptr, PROFILE_C_LOCAL_ALLOC_ZERO,
-                profile_elapsed(profile_ptr, profile_phase_start));
 
-    tensor_contract_1(A_local, B_full, C_local, comm, p, q_per_proc, r, s,
-                      profile_ptr);
+    tensor_contract_1(A_local, B_full, C_local, comm, p, q_per_proc, r, s);
 
-    profile_phase_start = profile_mark(profile_ptr);
     MPI_Barrier(comm);
-    profile_add(profile_ptr, PROFILE_FINAL_BARRIER_WAIT,
-                profile_elapsed(profile_ptr, profile_phase_start));
     double end_time = MPI_Wtime();
 
     if (rank == 0) {
@@ -1643,21 +1022,20 @@ void testcase1(MPI_Comm comm)
              << " s\tGFlops: " << gflops << endl;
     }
 
-#if TC_PROFILE
-    print_profile("Case1", "tensor_contract_1", profile,
-                  end_time - start_time, comm);
-#endif
-
-    vector<double> C_ref(c_local_size, 0.0);
-    reference_tensor_contract_1(A_local, B_full, C_ref, comm, p, q_per_proc, r, s);
-
-    double max_err = check_relative_error(C_local, C_ref, 1e-10, 10);
-    cout << "rank " << rank;
-    if (max_err > 1e-10 || isnan(max_err)) {
-        cout << " Max error: " << scientific << max_err;
+#if !PERF
+    if (!g_perf) {
+        vector<double> C_ref(c_local_size, 0.0);
+        reference_tensor_contract_1(A_local, B_full, C_ref, comm, p, q_per_proc,
+                                    r, s);
+        double max_err = check_relative_error(C_local, C_ref, 1e-10, 10);
+        cout << "rank " << rank;
+        if (max_err > 1e-10 || isnan(max_err)) {
+            cout << " Max error: " << scientific << max_err;
+        }
+        cout << (max_err > 1e-10 || isnan(max_err) ? " FAIL" : " PASS") << endl;
+        cout << defaultfloat;
     }
-    cout << (max_err > 1e-10 || isnan(max_err) ? " FAIL" : " PASS") << endl;
-    cout << defaultfloat;
+#endif
 }
 
 void testcase2(MPI_Comm comm)
@@ -1673,14 +1051,9 @@ void testcase2(MPI_Comm comm)
         cout << "\nTest Case 2: (" << p << "," << q << "," << r << ") x ("
              << t << "," << p << "," << r << "," << s << ") -> ("
              << q << "," << t << "," << s << ")" << endl;
-#if TC_PROFILE
-        cout << "Case2 PREFETCH_DEPTH: " << PREFETCH_DEPTH_CASE2 << endl;
-        cout << "BCAST_MODE: " << BCAST_MODE
-             << "  BCAST_CHUNKS: " << BCAST_CHUNKS
-             << "  TOUCH_B_PANELS: " << TOUCH_B_PANELS << endl;
-        cout << "Case2 panel order: "
-             << (CASE2_PANEL_ORDER == 1 ? "pi-major" : "ti-major") << endl;
-#endif
+        if (g_perf) {
+            cout << "PERF=1 (skip reference check)" << endl;
+        }
     }
 
     vector<double> B_full;
@@ -1691,28 +1064,15 @@ void testcase2(MPI_Comm comm)
     size_t a_local_size = static_cast<size_t>(p) * q_per_proc * r;
     vector<double> A_local = generate_tensor(a_local_size, 12345);
 
-    ProfileStats profile;
-    ProfileStats *profile_ptr = nullptr;
-#if TC_PROFILE
-    profile_ptr = &profile;
-#endif
-
     MPI_Barrier(comm);
     double start_time = MPI_Wtime();
 
     size_t c_local_size = static_cast<size_t>(q_per_proc) * t * s;
-    double profile_phase_start = profile_mark(profile_ptr);
     vector<double> C_local(c_local_size, 0.0);
-    profile_add(profile_ptr, PROFILE_C_LOCAL_ALLOC_ZERO,
-                profile_elapsed(profile_ptr, profile_phase_start));
 
-    tensor_contract_2(A_local, B_full, C_local, comm, p, q_per_proc, r, s, t,
-                      profile_ptr);
+    tensor_contract_2(A_local, B_full, C_local, comm, p, q_per_proc, r, s, t);
 
-    profile_phase_start = profile_mark(profile_ptr);
     MPI_Barrier(comm);
-    profile_add(profile_ptr, PROFILE_FINAL_BARRIER_WAIT,
-                profile_elapsed(profile_ptr, profile_phase_start));
     double end_time = MPI_Wtime();
 
     if (rank == 0) {
@@ -1722,22 +1082,20 @@ void testcase2(MPI_Comm comm)
              << " s \tGFlops: " << gflops << endl;
     }
 
-#if TC_PROFILE
-    print_profile("Case2", "tensor_contract_2", profile,
-                  end_time - start_time, comm);
-#endif
-
-
-    vector<double> C_ref(c_local_size, 0.0);
-    reference_tensor_contract_2(A_local, B_full, C_ref, comm, p, q_per_proc, r, s, t);
-
-    double max_err = check_relative_error(C_local, C_ref, 1e-10, 10);
-    cout << "rank " << rank;
-    if (max_err > 1e-10 || isnan(max_err)) {
-        cout << " Max error: " << scientific << max_err;
+#if !PERF
+    if (!g_perf) {
+        vector<double> C_ref(c_local_size, 0.0);
+        reference_tensor_contract_2(A_local, B_full, C_ref, comm, p, q_per_proc,
+                                    r, s, t);
+        double max_err = check_relative_error(C_local, C_ref, 1e-10, 10);
+        cout << "rank " << rank;
+        if (max_err > 1e-10 || isnan(max_err)) {
+            cout << " Max error: " << scientific << max_err;
+        }
+        cout << (max_err > 1e-10 || isnan(max_err) ? " FAIL" : " PASS") << endl;
+        cout << defaultfloat;
     }
-    cout << (max_err > 1e-10 || isnan(max_err) ? " FAIL" : " PASS") << endl;
-    cout << defaultfloat;
+#endif
 }
 
 int main(int argc, char **argv)
@@ -1748,6 +1106,10 @@ int main(int argc, char **argv)
     int rank, size;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
     MPI_Comm_size(MPI_COMM_WORLD, &size);
+
+    if (want_perf_mode(argc, argv)) {
+        g_perf = 1;
+    }
 
     if (provided < MPI_THREAD_FUNNELED) {
         if (rank == 0) {
