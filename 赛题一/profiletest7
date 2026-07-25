@@ -1,0 +1,137 @@
+==== Case1 TC_PROFILE (MPI_MAX across ranks) ====
+structure (optimized test7):
+  SB_CHUNK:          8
+  B_packed index:    kb-major; C in-place; no root mirror
+  pipeline:          Wait→pack(+tail)→post→MMA(+MPI_Test)
+  SHM bcast:         NO (Ibcast only)
+  MMA_K_MAIN:        128  HotBuf=HbwOpM
+  panels=4  depth=4  num_tiles=790  panel_bytes=400000000  (381.469727 MiB)
+--- timed-zone breakdown ---
+C_local alloc+zero         0.008576 s  ( 0.7%)
+contract total             1.188683 s  (97.8%)
+  setup alloc              0.131185 s  (10.8%)
+  init Ibcast post         0.000279 s  ( 0.0%)
+  A prepack                0.035884 s  ( 3.0%)
+  C_work alloc+zero        0.000000 s  ( 0.0%)
+  B_packed alloc           0.030013 s  ( 2.5%)
+  MPI_Wait exposed         0.880306 s  (72.4%)
+  root DDR->HBM            0.000000 s  ( 0.0%)
+  early next post          0.000004 s  ( 0.0%)
+  B pack wall              0.011106 s  ( 0.9%)
+  MMA parallel wall        0.401259 s  (33.0%)
+    C load (max-thr)       0.003572 s  ( 0.3%)
+    MMA+store (max-thr)    0.228006 s  (18.8%)
+    C store (max-thr)      0.002742 s  ( 0.2%)
+  progress drain           0.000000 s  ( 0.0%)
+  s-tail                   0.000000 s  ( 0.0%)
+  final C_work copy        0.000000 s  ( 0.0%)
+final barrier wait         0.114359 s  ( 9.4%)
+--- aggregates ---
+timed total max/min/avg: 1.215451 / 1.215289 / 1.215374 s
+setup sum:                0.197361 s
+panel-loop sum:           1.292674 s
+tile inner max-thr:       0.234319 s
+--- MPI fine diagnosis ---
+payload total:            1.600000 GB  (4 panels × 381.469727 MiB)
+per-rank (wait / mma / pack / contract / timed):
+  rank 0:  0.880306  0.228966  0.011106  1.188683  1.215308  [root]
+  rank 1:  0.594722  0.320298  0.009784  1.107590  1.215446
+  rank 2:  0.561530  0.331569  0.009735  1.081680  1.215289
+  rank 3:  0.745264  0.244521  0.009694  1.176748  1.215451
+  rank 4:  0.587580  0.401259  0.009771  1.187616  1.215321
+  rank 5:  0.571990  0.336972  0.009498  1.107630  1.215436
+  rank 6:  0.599832  0.284984  0.009658  1.081615  1.215302
+  rank 7:  0.672982  0.306986  0.009726  1.177053  1.215438
+wait min/avg/max:         0.561530 / 0.651776 / 0.880306 s  (min@rank2 max@rank0)
+wait imbalance:           max/avg=1.351  spread(max-min)=0.318776 s
+mma min/max:              0.228966 / 0.401259 s
+imbalance verdict:        MILD spread → check per-rank table; root often lower
+Ibcast lifetime sum:      3.293789 s  (post→WaitDone, max-rank; = full message)
+Wait exposed sum:         0.880306 s  (only the un-hidden part)
+overlap hide ratio:       0.733  (1=fully hidden by pack/MMA, 0=no overlap)
+eff BW (by lifetime):     0.485763 GB/s
+exposed BW (by wait):     1.817550 GB/s  (higher ⇒ wait shorter relative to payload)
+size-vs-count hint:      FEW LARGE panels (381.469727 MiB × 4) →
+  bottleneck likely BANDWIDTH / single-message time
+MPI_Test during MMA:      calls_sum=1200  ready_sum=0  ready_rate=0.000%
+per-panel (max across ranks): idx  wait    lifetime  pack@r0  mma@r0
+  p[ 0]   0.412544  0.480570  0.002826  0.056846
+  p[ 1]   0.194763  0.735001  0.002787  0.057469
+  p[ 2]   0.154480  0.949736  0.002772  0.057454
+  p[ 3]   0.138762  1.128482  0.002721  0.057197
+==== end Case1 profile ====
+
+==== Case2 TC_PROFILE (MPI_MAX across ranks) ====
+structure (optimized test7):
+  SB_CHUNK:          8
+  B_packed index:    kb-major; C in-place; no root mirror
+  Case2 panel order:  pi-major
+  pipeline:          Wait→pack(+tail)→post→MMA(+MPI_Test)
+  SHM bcast:         NO (Ibcast only)
+  MMA_K_MAIN:        128  HotBuf=HbwOpM
+  panels=16  depth=4  num_tiles=160  panel_bytes=160000000  (152.587891 MiB)
+--- timed-zone breakdown ---
+C_local alloc+zero         0.007580 s  ( 0.6%)
+contract total             1.331340 s  (98.8%)
+  setup alloc              0.049122 s  ( 3.6%)
+  init Ibcast post         0.000096 s  ( 0.0%)
+  A prepack                0.014191 s  ( 1.1%)
+  C_work alloc+zero        0.000000 s  ( 0.0%)
+  B_packed alloc           0.012844 s  ( 1.0%)
+  MPI_Wait exposed         0.914828 s  (67.9%)
+  root DDR->HBM            0.000000 s  ( 0.0%)
+  early next post          0.000620 s  ( 0.0%)
+  B pack wall              0.047619 s  ( 3.5%)
+  MMA parallel wall        0.432398 s  (32.1%)
+    C load (max-thr)       0.003460 s  ( 0.3%)
+    MMA+store (max-thr)    0.184482 s  (13.7%)
+    C store (max-thr)      0.002433 s  ( 0.2%)
+  progress drain           0.000000 s  ( 0.0%)
+  s-tail                   0.000000 s  ( 0.0%)
+  final C_work copy        0.000000 s  ( 0.0%)
+final barrier wait         0.251538 s  (18.7%)
+--- aggregates ---
+timed total max/min/avg: 1.347586 / 1.347567 / 1.347576 s
+setup sum:                0.076253 s
+panel-loop sum:           1.395464 s
+tile inner max-thr:       0.190374 s
+--- MPI fine diagnosis ---
+payload total:            2.560000 GB  (16 panels × 152.587891 MiB)
+per-rank (wait / mma / pack / contract / timed):
+  rank 0:  0.840024  0.186576  0.047619  1.101313  1.347568  [root]
+  rank 1:  0.914828  0.311154  0.028997  1.331340  1.347585
+  rank 2:  0.673853  0.302870  0.028798  1.081151  1.347568
+  rank 3:  0.770567  0.324583  0.028828  1.199860  1.347583
+  rank 4:  0.622536  0.363324  0.029016  1.094141  1.347567
+  rank 5:  0.791139  0.432398  0.028801  1.330919  1.347586
+  rank 6:  0.640985  0.332665  0.028559  1.080832  1.347570
+  rank 7:  0.879151  0.213432  0.028855  1.199592  1.347585
+wait min/avg/max:         0.622536 / 0.766635 / 0.914828 s  (min@rank4 max@rank1)
+wait imbalance:           max/avg=1.193  spread(max-min)=0.292292 s
+mma min/max:              0.186576 / 0.432398 s
+imbalance verdict:        MILD spread → check per-rank table; root often lower
+Ibcast lifetime sum:      4.682250 s  (post→WaitDone, max-rank; = full message)
+Wait exposed sum:         0.914828 s  (only the un-hidden part)
+overlap hide ratio:       0.805  (1=fully hidden by pack/MMA, 0=no overlap)
+eff BW (by lifetime):     0.546746 GB/s
+exposed BW (by wait):     2.798341 GB/s  (higher ⇒ wait shorter relative to payload)
+size-vs-count hint:      MANY panels (16 × 152.587891 MiB) → bottleneck likely
+MPI_Test during MMA:      calls_sum=2160  ready_sum=0  ready_rate=0.000%
+per-panel (max across ranks): idx  wait    lifetime  pack@r0  mma@r0
+  p[ 0]   0.156073  0.184217  0.002884  0.011443
+  p[ 1]   0.070593  0.265587  0.003136  0.011540
+  p[ 2]   0.053989  0.341083  0.002993  0.011484
+  p[ 3]   0.048882  0.413410  0.002972  0.011504
+  p[ 4]   0.044620  0.297958  0.002942  0.011779
+  p[ 5]   0.050352  0.292718  0.002916  0.011610
+  p[ 6]   0.049633  0.289337  0.002879  0.011841
+  p[ 7]   0.044201  0.284954  0.002826  0.011637
+  p[ 8]   0.044807  0.283846  0.002808  0.011691
+  p[ 9]   0.047214  0.274569  0.002858  0.011706
+  p[10]   0.060317  0.268947  0.003154  0.011937
+  p[11]   0.064832  0.288597  0.002975  0.011711
+  p[12]   0.056243  0.300992  0.003209  0.011550
+  p[13]   0.069257  0.314768  0.003322  0.011898
+  p[14]   0.056501  0.306709  0.002900  0.011581
+  p[15]   0.071368  0.285138  0.002844  0.011665
+==== end Case2 profile ====

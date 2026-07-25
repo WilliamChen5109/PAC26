@@ -294,13 +294,13 @@ struct KuplShmPanelBcast {
         for (int i = 0; i < nbuf; ++i) {
             if (kupl_shm_win_alloc(bytes, kcomm, &bufs[static_cast<size_t>(i)],
                                    &wins[static_cast<size_t>(i)]) != KUPL_OK) {
-                destroy();
+                cleanup();
                 return false;
             }
             if (kupl_shm_bcast_init(bufs[static_cast<size_t>(i)], count,
                                     KUPL_SHM_DATATYPE_DOUBLE, 0, kcomm,
                                     &reqs[static_cast<size_t>(i)]) != KUPL_OK) {
-                destroy();
+                cleanup();
                 return false;
             }
         }
@@ -340,7 +340,9 @@ struct KuplShmPanelBcast {
         in_flight[static_cast<size_t>(slot)] = 0;
     }
 
-    void destroy()
+    // Named cleanup (not destroy): avoids clash with std::destroy under
+    // `using namespace std`.
+    void cleanup()
     {
         for (int i = 0; i < nbuf; ++i) {
             if (in_flight[static_cast<size_t>(i)]) {
@@ -364,7 +366,7 @@ struct KuplShmPanelBcast {
         nbuf = 0;
     }
 
-    ~KuplShmPanelBcast() { destroy(); }
+    ~KuplShmPanelBcast() { cleanup(); }
 };
 #endif // USE_KUPL_SHM_BCAST
 
@@ -460,10 +462,22 @@ inline void mma_32x16_k_accum(double *c_tile, const double *a_tile, const double
 inline void mma_32x16_runtime_k_accum(double *c_tile, const double *a_tile,
                                       const double *b_tile, int kc)
 {
-    if (kc == 512) {
+    if (kc == 1024) {
+        mma_32x16_k_accum<1024>(c_tile, a_tile, b_tile);
+    } else if (kc == 768) {
+        mma_32x16_k_accum<768>(c_tile, a_tile, b_tile);
+    } else if (kc == 512) {
         mma_32x16_k_accum<512>(c_tile, a_tile, b_tile);
     } else if (kc == 392) {
         mma_32x16_k_accum<392>(c_tile, a_tile, b_tile);
+    } else if (kc == 256) {
+        mma_32x16_k_accum<256>(c_tile, a_tile, b_tile);
+    } else if (kc == 136) {
+        mma_32x16_k_accum<136>(c_tile, a_tile, b_tile);
+    } else if (kc == 128) {
+        mma_32x16_k_accum<128>(c_tile, a_tile, b_tile);
+    } else if (kc == 8) {
+        mma_32x16_k_accum<8>(c_tile, a_tile, b_tile);
     } else {
         for (int k = 0; k < kc; ++k) {
             const double *a_col = a_tile + k * MMA_M;
