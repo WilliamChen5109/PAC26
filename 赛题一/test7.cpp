@@ -1,10 +1,9 @@
 // test7.cpp
-// MPI_Ibcast 多缓冲流水 + KUPL MMA (全程 FP64) + HotBuf + SB_CHUNK。
+// MPI_Ibcast 多缓冲流水 + KUPL MMA (FP64) + HotBuf + SB_CHUNK。
 // 针对 TC_PROFILE 瓶颈优化：
-//   1) 去掉 progress_drain；MMA 分批后由 MPI 主线程安全推进通信
+//   1) 去掉 MMA 后 progress_drain；流水：Wait → pack(+tail) → post next → MMA(+MPI_Test)
 //   2) SB_CHUNK=8 + kb-major B_packed；C in-place；无 root mirror
 //   3) Case2 CASE2_PANEL_ORDER=1 (pi-major)
-//   4) 每个线程的 FP64 C tile 起始地址至少 64 字节对齐
 //
 // Compile:
 //   mpic++ -O3 -std=c++17 -fopenmp -mcpu=hip11 -foptimize-loops \
@@ -22,7 +21,6 @@
 #include <cstring>
 #include <iomanip>
 #include <iostream>
-#include <new>
 #include <numeric>
 #include <random>
 #include <vector>
@@ -190,64 +188,6 @@ inline void fast_copy(void *dst, const void *src, size_t bytes)
     }
     memcpy(dst, src, bytes);
 }
-
-// One allocation keeps every thread-private tile 64-byte aligned.  The tile
-// stride is checked below, so alignment is preserved for every thread slice.
-struct AlignedTileStorage {
-    static constexpr size_t kAlignment = 64;
-
-    double *ptr = nullptr;
-    size_t n = 0;
-
-    AlignedTileStorage() = default;
-    explicit AlignedTileStorage(size_t count) { alloc(count); }
-    AlignedTileStorage(const AlignedTileStorage &) = delete;
-    AlignedTileStorage &operator=(const AlignedTileStorage &) = delete;
-    AlignedTileStorage(AlignedTileStorage &&o) noexcept : ptr(o.ptr), n(o.n)
-    {
-        o.ptr = nullptr;
-        o.n = 0;
-    }
-    AlignedTileStorage &operator=(AlignedTileStorage &&o) noexcept
-    {
-        if (this != &o) {
-            release();
-            ptr = o.ptr;
-            n = o.n;
-            o.ptr = nullptr;
-            o.n = 0;
-        }
-        return *this;
-    }
-    ~AlignedTileStorage() { release(); }
-
-    void alloc(size_t count)
-    {
-        release();
-        if (count == 0) {
-            return;
-        }
-        const size_t bytes = count * sizeof(double);
-        const size_t alloc_bytes =
-            (bytes + kAlignment - 1) & ~(kAlignment - 1);
-        ptr = static_cast<double *>(
-            std::aligned_alloc(kAlignment, alloc_bytes));
-        if (ptr == nullptr) {
-            throw std::bad_alloc();
-        }
-        n = count;
-    }
-
-    void release()
-    {
-        std::free(ptr);
-        ptr = nullptr;
-        n = 0;
-    }
-
-    double *data() { return ptr; }
-    const double *data() const { return ptr; }
-};
 
 // 指南 kupl_memcpy_async：queue + event；无 SDMA 时可能退化为同步并打 warning
 struct AsyncCopyEngine {
@@ -448,33 +388,9 @@ inline void prof_mark_wait(ProfileStats *p, int panel, double wait_sec)
         return;
     }
     p->wait_panel[panel] = wait_sec;
-    if (p->wait_done_stamp[panel] == 0.0) {
-        p->wait_done_stamp[panel] = prof_now();
-    }
+    p->wait_done_stamp[panel] = prof_now();
     p->panels_recorded = max(p->panels_recorded, panel + 1);
     p->value[PROF_MPI_WAIT] += wait_sec;
-}
-
-inline void prof_mark_ready(ProfileStats *p, int panel)
-{
-    if (p == nullptr || panel < 0 || panel >= TC_PROFILE_MAX_PANELS) {
-        return;
-    }
-    if (p->wait_done_stamp[panel] == 0.0) {
-        p->wait_done_stamp[panel] = prof_now();
-    }
-}
-
-inline void prof_mark_test(ProfileStats *p, int panel, bool ready)
-{
-    if (p == nullptr) {
-        return;
-    }
-    ++p->mpi_test_calls;
-    if (ready) {
-        ++p->mpi_test_ready;
-        prof_mark_ready(p, panel);
-    }
 }
 
 inline void prof_mark_pack_mma(ProfileStats *p, int panel, double pack_sec,
@@ -798,8 +714,6 @@ inline void print_profile(const char *, const ProfileStats &, double, MPI_Comm) 
 inline void prof_mark_post(ProfileStats *, int) {}
 inline void prof_mark_wait(ProfileStats *, int, double) {}
 inline void prof_mark_pack_mma(ProfileStats *, int, double, double) {}
-inline void prof_mark_ready(ProfileStats *, int) {}
-inline void prof_mark_test(ProfileStats *, int, bool) {}
 #endif
 
 //误差校验函数
@@ -844,26 +758,6 @@ constexpr int MMA_M = 32;
 constexpr int MMA_N = 16;
 constexpr int MMA_K_MAIN = 128; // r=5000 时 L1 更友好；尾块 kc=8
 constexpr int QB_GROUP = 4;
-constexpr int MMA_PROGRESS_TILES = 64;
-constexpr size_t THREAD_TILE_ELEMS =
-    static_cast<size_t>(QB_GROUP) * SB_CHUNK * MMA_M * MMA_N;
-static_assert(THREAD_TILE_ELEMS % 8u == 0);
-
-inline void progress_panel_requests(MPI_Request *requests,
-                                    const int *panels_in_slot, int depth,
-                                    ProfileStats *prof)
-{
-    // Only the MPI-initializing thread calls this helper. Calling MPI from a
-    // KUPL executor would violate the MPI_THREAD_FUNNELED contract.
-    for (int slot = 0; slot < depth; ++slot) {
-        if (requests[slot] == MPI_REQUEST_NULL) {
-            continue;
-        }
-        int ready = 0;
-        MPI_Test(&requests[slot], &ready, MPI_STATUS_IGNORE);
-        prof_mark_test(prof, panels_in_slot[slot], ready != 0);
-    }
-}
 
 // F64 32x16：A 列主 Stride<1,32>，B/C 行主 Stride<16,1>
 // K=128/8 用 x1 + atom_shape.k；若改 MMA_K_MAIN=512 可换 KP36_32x16x512_F64F64F64
@@ -1050,10 +944,8 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
     }
 
     MPI_Request panel_req[PREFETCH_DEPTH];
-    int panel_in_slot[PREFETCH_DEPTH];
     for (int d = 0; d < PREFETCH_DEPTH; ++d) {
         panel_req[d] = MPI_REQUEST_NULL;
-        panel_in_slot[d] = -1;
     }
 #if TC_PROFILE
     prof_add(prof, PROF_SETUP_ALLOC, prof_now() - t0);
@@ -1066,7 +958,6 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
         return B_recv[slot];
     };
     auto post_panel = [&](int panel, int slot) {
-        panel_in_slot[slot] = panel;
         MPI_Ibcast(ibcast_buf(panel, slot),
                    static_cast<int>(panel_size), MPI_DOUBLE, 0, comm,
                    &panel_req[slot]);
@@ -1116,7 +1007,9 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
 #endif
 
     const int nthr = kupl_nthreads();
-    AlignedTileStorage thr_c(static_cast<size_t>(nthr) * THREAD_TILE_ELEMS);
+    vector<vector<double>> thr_c(
+        static_cast<size_t>(nthr),
+        vector<double>(static_cast<size_t>(QB_GROUP) * SB_CHUNK * c_tile_stride));
 #if TC_PROFILE
     vector<double> thr_cload(static_cast<size_t>(nthr), 0.0);
     vector<double> thr_mma(static_cast<size_t>(nthr), 0.0);
@@ -1196,12 +1089,25 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
         const double t_mma0 = prof_now();
 #endif
 
-        for (int tile_begin = 0; tile_begin < num_tiles;
-             tile_begin += MMA_PROGRESS_TILES) {
-            const int tile_end = min(tile_begin + MMA_PROGRESS_TILES, num_tiles);
-            kupl_for_1d(tile_begin, tile_end, [&](int64_t idx, int tid, int) {
-            double *c_tiles =
-                thr_c.data() + static_cast<size_t>(tid) * THREAD_TILE_ELEMS;
+        kupl_for_1d(0, num_tiles, [&](int64_t idx, int tid, int) {
+            if (tid == 0) {
+                int fl = 0;
+                for (int j = 0; j < depth; ++j) {
+                    if (panel_req[j] != MPI_REQUEST_NULL) {
+                        MPI_Test(&panel_req[j], &fl, MPI_STATUS_IGNORE);
+#if TC_PROFILE
+                        if (prof != nullptr) {
+                            ++prof->mpi_test_calls;
+                            if (fl) {
+                                ++prof->mpi_test_ready;
+                            }
+                        }
+#endif
+                    }
+                }
+            }
+
+            double *c_tiles = thr_c[static_cast<size_t>(tid)].data();
             const int qbg_idx = static_cast<int>(idx) / num_sb_chunks;
             const int sb_chunk = static_cast<int>(idx) - qbg_idx * num_sb_chunks;
             const int qb_group = qbg_idx * q_group_step;
@@ -1297,9 +1203,7 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
 #if TC_PROFILE
             thr_cstore[static_cast<size_t>(tid)] += prof_now() - ts0;
 #endif
-            });
-            progress_panel_requests(panel_req, panel_in_slot, depth, prof);
-        }
+        });
 #if TC_PROFILE
         prof_mark_pack_mma(prof, pi, pack_sec, prof_now() - t_mma0);
 #endif
@@ -1358,10 +1262,8 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
     }
 
     MPI_Request panel_req[PREFETCH_DEPTH];
-    int panel_in_slot[PREFETCH_DEPTH];
     for (int d = 0; d < PREFETCH_DEPTH; ++d) {
         panel_req[d] = MPI_REQUEST_NULL;
-        panel_in_slot[d] = -1;
     }
 #if TC_PROFILE
     prof_add(prof, PROF_SETUP_ALLOC, prof_now() - t0);
@@ -1377,7 +1279,6 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
         return B_recv[slot];
     };
     auto post_panel = [&](int panel_seq, int slot) {
-        panel_in_slot[slot] = panel_seq;
         MPI_Ibcast(ibcast_buf(panel_seq, slot),
                    static_cast<int>(panel_size), MPI_DOUBLE, 0, comm,
                    &panel_req[slot]);
@@ -1427,7 +1328,9 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
 #endif
 
     const int nthr = kupl_nthreads();
-    AlignedTileStorage thr_c(static_cast<size_t>(nthr) * THREAD_TILE_ELEMS);
+    vector<vector<double>> thr_c(
+        static_cast<size_t>(nthr),
+        vector<double>(static_cast<size_t>(QB_GROUP) * SB_CHUNK * c_tile_stride));
 #if TC_PROFILE
     vector<double> thr_cload(static_cast<size_t>(nthr), 0.0);
     vector<double> thr_mma(static_cast<size_t>(nthr), 0.0);
@@ -1510,12 +1413,25 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
         const double t_mma0 = prof_now();
 #endif
 
-        for (int tile_begin = 0; tile_begin < num_tiles;
-             tile_begin += MMA_PROGRESS_TILES) {
-            const int tile_end = min(tile_begin + MMA_PROGRESS_TILES, num_tiles);
-            kupl_for_1d(tile_begin, tile_end, [&](int64_t idx, int tid, int) {
-            double *c_tiles =
-                thr_c.data() + static_cast<size_t>(tid) * THREAD_TILE_ELEMS;
+        kupl_for_1d(0, num_tiles, [&](int64_t idx, int tid, int) {
+            if (tid == 0) {
+                int fl = 0;
+                for (int j = 0; j < depth; ++j) {
+                    if (panel_req[j] != MPI_REQUEST_NULL) {
+                        MPI_Test(&panel_req[j], &fl, MPI_STATUS_IGNORE);
+#if TC_PROFILE
+                        if (prof != nullptr) {
+                            ++prof->mpi_test_calls;
+                            if (fl) {
+                                ++prof->mpi_test_ready;
+                            }
+                        }
+#endif
+                    }
+                }
+            }
+
+            double *c_tiles = thr_c[static_cast<size_t>(tid)].data();
             const int qbg_idx = static_cast<int>(idx) / num_sb_chunks;
             const int sb_chunk = static_cast<int>(idx) - qbg_idx * num_sb_chunks;
             const int qb_group = qbg_idx * q_group_step;
@@ -1615,9 +1531,7 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
 #if TC_PROFILE
             thr_cstore[static_cast<size_t>(tid)] += prof_now() - ts0;
 #endif
-            });
-            progress_panel_requests(panel_req, panel_in_slot, depth, prof);
-        }
+        });
 #if TC_PROFILE
         prof_mark_pack_mma(prof, panel_seq, pack_sec, prof_now() - t_mma0);
 #endif
