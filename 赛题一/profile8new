@@ -1,0 +1,23 @@
+Case1 profile MPI_MAX seconds [case1-sblock-case2-panelComm]:
+  timed total max: 0.89936
+  C alloc+zero: 0.00815832 s (0.907125%)
+  B buffer alloc: 0.0477157 s (5.30551%)
+  communication post: 0.444326 s (49.4047%)
+  communication wait: 9.548e-05 s (0.0106164%)
+  A prepack: 0.0207916 s (2.31182%)
+  B pack: 0.0550063 s (6.11616%)
+  compute region: 0.301056 s (33.4745%)
+  tail: 0 s (0%)
+  final barrier wait: 0.0722936 s (8.03834%)
+
+Case2 profile MPI_MAX seconds [case1-sblock-case2-panelComm]:
+  timed total max: 1.04108
+  C alloc+zero: 0.00741801 s (0.712528%)
+  B buffer alloc: 0.000268234 s (0.0257649%)
+  communication post: 0.000576317 s (0.0553575%)
+  communication wait: 0.83627 s (80.327%)
+  A prepack: 0.019086 s (1.83328%)
+  B pack: 0.0498472 s (4.78801%)
+  compute region: 0.15713 s (15.0929%)
+  tail: 0 s (0%)
+  final barrier wait: 0.0747916 s (7.18402%)

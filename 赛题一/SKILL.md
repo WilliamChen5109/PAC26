@@ -1,0 +1,155 @@
+---
+name: fp64-mpi-kunpeng-optimizer
+description: Profile and optimize FP64-only MPI tensor contractions on Kunpeng HPCKit while preserving the mathematical definition, input/output layouts, dimensions, and C[q][t][s] indexing. Use when a profile, C/C++ kernel, MPI_Ibcast pipeline, KUPL/MMA code, HBM/NUMA placement, or Kunpeng HPCKit manual must be analyzed; only change code inside the MPI timed region or necessary operator helpers, and never introduce BF16/BF16-like arithmetic.
+---
+
+# FP64 MPI Kunpeng optimizer
+
+Use this skill to turn a timed profile plus `test8.cpp`-style source into an evidence-backed diagnosis and a safe optimization plan. Preserve FP64 arithmetic, tensor equations, dimensions, input/output layout, and the exact `C[q][t][s]` index expression. The target machine may be offline: perform static file/profile analysis and requested edits only; never probe, compile, launch, or benchmark an environment unless explicitly authorized.
+
+## Workflow
+
+1. Read the profile first. Rank bottlenecks by MPI-max wall time, not by local rank averages. Compute the exposed-wait fraction, progress-completion ratio, effective logical bandwidth, and the fraction spent in compute, packing, allocation, and barriers.
+2. Map every profile bucket to the timed source region: `MPI_Ibcast` post, `MPI_Wait`, progress polling, pack, KUPL/MMA compute, and final barrier. Check whether a purported overlap mechanism actually makes progress.
+3. Inspect thread semantics. `MPI_THREAD_SERIALIZED` allows one MPI-calling thread at a time; it is not a background progress engine. Look for callbacks that call MPI from KUPL workers, shared flags such as `worker_progress_done`, and any possibility of two threads entering MPI concurrently.
+4. Check communication geometry. Relate message size, number of units, prefetch depth, panel order, root-side copies, and tile batches. A smaller BCAST block can increase request count without improving transport progress.
+5. Use the supplied HPCKit references only for supported knobs and APIs. Prefer runtime algorithm/transport sweeps before source changes. Keep all experiments FP64 and validate numerical output with the existing reference check.
+6. Propose changes in priority order, with an expected mechanism, a measurement, and a rollback condition. Report attempted changes explicitly, including changes that had no effect.
+
+## Current case facts and prior attempt
+
+The supplied `profiletest8` reports:
+
+- Case 1: 0.907887 s MPI-max; `MPI_Wait` 0.565536 s (62.29%), compute 0.327711 s (36.10%); 80 units, 19.53125 MiB each, depth 4.
+- Case 2: 1.299477 s MPI-max; `MPI_Wait` 0.945186 s (72.74%), compute 0.364767 s (28.07%); 128 units, 19.53125 MiB each, depth 4.
+- `MPI_Testsome` calls/completions/empty are 632/0/632 and 1016/0/1016. The ready-before-Wait ratio is 0, so the apparent KUPL tid0 progress path did not complete a request before the next wait.
+- Effective logical broadcast bandwidth is only 0.434 GB/s (Case 1) and 0.494 GB/s (Case 2), while pack and allocation are small secondary costs.
+- Already tried: reducing `BCAST_SB_TILES` from 64 to 32. It did not improve runtime; treat this as evidence that message granularity alone is not fixing progress/transport.
+- Confirmed ineffective: `UCG_PLANC_UCX_NPOLLS=3,8,16,32`; `MPI_Testsome` completions and ready-before-Wait did not improve enough to reduce total time.
+- Confirmed ineffective: `UCG_PLANC_UCX_IBCAST_ATTR` IDs 4, 9, 10, and 11–14; `UCX_TLS=sm,rc_x`; and the `--mca coll ^ucg` comparison. Treat broad UCG/UCX algorithm selection as exhausted for this case.
+- Confirmed ineffective: `MPI_PROGRESS_BATCH_TILES=16,32,64`. Increasing polling frequency did not produce a useful completion/total-time improvement.
+- Confirmed ineffective: `BCAST_SB_TILES=32,64,128` and prefetch depth 2, 4, 8. Restore 64/depth 4 as the neutral baseline unless a later structural communication change creates real overlap.
+- The source uses FP64 `MPI_DOUBLE` and FP64 MMA (`KP36_32x16x1_F64F64F64`), and writes Case 2 output as `C_local[((q)*t+ti)*s+sb]`. Never replace this with BF16 or alter that index/layout.
+
+The supplied `profilenew` is an HBM placement trace, not a new wall-time profile. Every observed allocation returned `HBM(1)`, including approximately 19.53 MiB, 20 MiB, 100 MiB, and 200 MiB buffers. CPU 305/343/381/419/457/495/533/571 mapped consistently to expected HBM nodes 24/25/26/27/28/29/30/31. There were no `NOT_HBM` or verification errors. HBM fallback, remote-node placement, and HBM capacity failure are ruled out for this run.
+
+## Safe optimization order
+
+### A. Runtime-only communication sweep
+
+Do not repeat the following sweep unless the MPI implementation, topology, or source overlap mechanism changes materially. It has already been tested without useful improvement:
+
+- `UCG_PLANC_UCX_NPOLLS=3,8,16,32`.
+- `UCG_PLANC_UCX_IBCAST_ATTR=I:4,9,10,11,12,13,14`.
+- `UCX_TLS=sm,rc_x` and default UCG versus `--mca coll ^ucg`.
+- `MPI_PROGRESS_BATCH_TILES=16,32,64`.
+- `BCAST_SB_TILES=32,64,128` and prefetch depth 2,4,8.
+
+Classify these as negative evidence: the bottleneck is not removable by polling frequency, collective algorithm selection, block granularity, shallow request-window tuning, or HBM placement changes. Continue with structural overlap/progress ownership instead of a larger parameter sweep or allocator rewrite.
+
+### B. Timed-region/helper source fixes
+
+- Do not restore worker-side `MPI_Test`/`MPI_Testsome`. It produced no useful completions and is incompatible with clean `MPI_THREAD_FUNNELED` ownership.
+- Keep all MPI and KUPL SHM collective calls on the caller thread. Never reuse a Case 1 SHM slot or Case 2 MPI receive slot before its request completes and its raw B data has been packed locally.
+- Reduce lifecycle cost rather than adding progress machinery: one persistent Case 1 SHM slot and four Case 2 MPI panels are the current fixed policies.
+- Preserve the existing FP64 MMA tile shapes and packing contracts. Optimize loop order, copy placement, alignment, and helper implementation only when the source and destination indexing remain byte-for-byte layout compatible.
+
+### C. HBM/NUMA validation
+
+HBM placement has been verified by `kupl_hbw_verify(ptr, bytes, KUPL_HBW_TOUCH_PAGES)`: all observed buffers were HBM-resident on the rank-local paired nodes. Do not recommend changing `HBM_OFFSET`, replacing the allocator, or moving buffers to `KUPL_MEM_HIGH_BW`/`kupl_hbw_malloc` as a performance fix for this case. Keep the diagnostic macro disabled for scored timing because page touching perturbs allocation time.
+
+## Why this case is slow
+
+1. The dominant cost is exposed communication wait, not FP64 arithmetic. Case 1 exposes 0.565536 s in `MPI_Wait` (62.29%); Case 2 exposes 0.945186 s (72.74%). Compute is only 0.327711/0.364767 s, so improving MMA alone cannot recover the wall time.
+2. The intended overlap is not happening. All `MPI_Testsome` calls returned with zero completions and the ready-before-Wait ratio stayed zero. The KUPL `tid0` callback is a serialized polling point, not a continuously running MPI progress engine; requests remain unfinished until the next blocking wait.
+3. Runtime parameter scans did not alter this behavior. NPOLLS, IBCAST algorithms, transport selection, UCG bypass, polling batch, block size, and prefetch depth all failed to produce useful completion or lower time. This rules out simple algorithm selection and message-size tuning.
+4. Case 2 is slower because it carries 2.56 GB of logical broadcast payload in 128 units versus 1.60 GB in 80 units for Case 1. It exposes more wait and has additional root s-block copy/packing work, while compute time changes little.
+5. HBM is exonerated by `profilenew`: every checked allocation is on the expected local HBM node. Do not attribute the 62–73% wait to DDR fallback, remote HBM, or HBM capacity.
+
+The concise diagnosis is: communication progress is serialized/under-driven, so computation repeatedly reaches `MPI_Wait`; the transfer cannot be hidden behind the FP64 kernel. Change ownership/timing of MPI progress inside the allowed timed-region/helper scope, not FP64 math, HBM placement, or tensor layout.
+
+## Prior persistent SHM attempt
+
+An earlier `test8.cpp` revision used `USE_KUPL_SHM_BCAST=1` for both cases on the known single-node eight-rank placement:
+
+- Use two persistent slots (`KUPL_SHM_PREFETCH_DEPTH=2`) to post the next B block/panel while packing and computing the current one.
+- Use the SHM path for both Case 1 s-blocks and Case 2 whole panels.
+- Initialize each slot once with `kupl_shm_bcast_init`; reuse it with start/wait instead of constructing hundreds of MPI collective requests.
+- Keep the final short Case 1 block safe by zero-padding the fixed-capacity persistent slot while computing only the real element count.
+- Keep MPI calls on the caller thread under `MPI_THREAD_FUNNELED`; remove worker-thread `MPI_Test` from the active SHM path.
+- It also retained `MPI_Ibcast`, tree, ring, and pipe-ring compile-time fallbacks; the current source has deleted those failed alternatives.
+
+The earlier pipe-ring helper was not a true compute pipeline: it completed all segment receives/forwards with `MPI_Waitall` before B packing and MMA began. Do not call that implementation overlapped. Prefer the persistent SHM double buffer on this single-node topology. This change does not alter FP64 arithmetic, dimensions, tensor layouts, or `C[q][t][s]` indexing.
+
+This implementation is a static source edit for the user's offline target. Do not claim measured speedup until the user supplies a new target profile.
+
+The old `profilenew` HBM result covers the previous `DVec` allocations, not the new `kupl_shm_win_alloc` buffers. Do not claim that the SHM windows are HBM-resident. In the next supplied profile, check whether lower communication wait outweighs any increase in B-pack time from reading the shared window. The candidate succeeds only when MPI-max total time falls.
+
+## Measured result of the persistent SHM replacement
+
+The supplied before/after profiles are `profiletest8` and `profile8new`.
+
+### Case 1
+
+- Timed total changed from 0.951285 s to 0.908756 s: only about 4.5% faster.
+- Communication wait fell from 0.638589 s to 0.000090 s, but communication post rose from 0.002029 s to 0.398334 s.
+- B-buffer setup rose from 0.020310 s to 0.089784 s; B pack rose from 0.038034 s to 0.045357 s.
+- The previous compute bucket included 0.394207 s of nested MPI progress polling, so its fall from 0.614077 s to 0.234729 s is not an equivalent pure-MMA speedup.
+
+Conclusion: persistent SHM removes exposed wait but mostly moves the same critical-path work into synchronous `post`; retain this only as evidence of a small Case 1 benefit, not as the final design.
+
+### Case 2
+
+- Timed total changed from 0.909047 s to 1.841560 s: about 2.03x slower.
+- Communication wait fell from 0.706887 s to 0.000030 s, but communication post became 0.669309 s.
+- B-buffer setup rose from 0.000208 s to 0.291157 s, B pack from 0.045275 s to 0.123817 s, and final barrier wait from 0.039305 s to 0.271706 s.
+- Case 2 has sixteen 160 MiB panels. `KuplShmPanelBcast::post` copies each root panel into a SHM slot before starting the request, placing about 2.56 GB of root memcpy on the critical path. The request start is not usefully asynchronous in this profile, so double buffering does not hide that copy/distribution.
+- The large setup cost comes from creating two 160 MiB persistent windows plus communicator/request initialization. Cleanup (`request_free`, `win_free`, `comm_destroy`) occurs inside the timed contract but outside the named profile buckets, explaining part of the remaining unclassified time.
+- The B-pack increase shows that reading KUPL SHM windows is materially slower than reading the previously verified local-HBM buffers. The barrier increase shows substantial rank imbalance, consistent with root copy/SHM distribution and nonuniform shared-memory locality.
+
+Conclusion: reject whole-panel persistent SHM broadcast for Case 2. It transfers the bottleneck from wait to post and adds setup, cleanup, remote/shared-memory reads, and imbalance.
+
+### Revised rule
+
+Do not judge an asynchronous design by wait time alone. Treat `post + wait + setup + cleanup + induced pack/barrier increase` as the communication critical-path cost. A wait-to-post shift is not an optimization unless MPI-max timed total decreases materially.
+
+Do not repeat the current `kupl_shm_bcast_init/start/wait` whole-panel Case 2 design. A better design must eliminate the per-panel root memcpy instead of merely moving it earlier.
+
+## Measured result of the one-copy shared B candidate
+
+Reject the MPI-3 whole-image shared-window design and do not retry it.
+
+### Case 1
+
+- Timed total reached 2.4213 s, versus 0.951285 s for the MPI baseline and 0.908756 s for persistent KUPL SHM.
+- `shared B copy+sync` was 1.35032 s (55.77%) and cleanup was 0.765128 s (31.60%). Together they consumed about 87.37% of MPI-max total.
+- B pack was only 0.042140 s and compute 0.254634 s. The shared-window lifecycle, not FP64 work, caused the regression.
+
+### Case 2
+
+- Timed total reached 3.52975 s, versus 0.909047 s for the MPI baseline and 1.841560 s for whole-panel persistent KUPL SHM.
+- `shared B copy+sync` was 2.17674 s (61.67%) and cleanup was 0.924297 s (26.19%). Together they consumed about 87.85% of MPI-max total.
+- B pack rose to 0.226667 s and final barrier wait to 0.712413 s, confirming poor shared-image locality and severe rank imbalance in addition to window lifecycle cost.
+
+Near-zero communication wait is irrelevant here: `MPI_Win_allocate_shared/query/sync/free`, the root copy, synchronization, and induced imbalance dominate the timed contract. Do not propose one global shared B image, per-socket shared replicas, or another MPI shared-window variant without new evidence that removes both publication and teardown cost.
+
+## Current source policy
+
+Keep only the best measured case-specific paths in `test8.cpp`:
+
+- Case 1: persistent KUPL SHM s-block broadcast. Use one fixed-capacity slot, because the supplied profile shows synchronous `post` and nearly zero `wait`; extra slots add window/request setup and cleanup without useful overlap. Preserve zero-padding for the short final block and never reuse the slot before wait completes.
+- Case 2: use a four-deep manual flat fan-out instead of `MPI_Ibcast`. Rank 0 posts one `MPI_Isend` per peer; each non-root rank preposts one `MPI_Irecv` and waits only when consuming that panel. After packing, non-root ranks immediately repost their freed receive slot; rank 0 keeps its sends active across local compute and reclaims the slot only after MMA before sending the replacement panel.
+- Delete failed implementations instead of retaining compile-time fallbacks: whole-image MPI shared windows, Case 2 persistent KUPL SHM, blocking/tree/ring/pipe-ring collectives, and worker progress polling.
+- Keep the pi-major Case 2 panel order and the 64-tile Case 1 s-block geometry as fixed baselines. Preserve FP64 MMA, dimensions, physical offsets, and `C[((q)*t+ti)*s+sb]` exactly.
+
+The latest supplied `profile8new` reports Case 1 at 0.89936 s and Case 2 at 1.04108 s. Case 2 still spends 0.836270 s, or 80.33%, in communication wait while post is only 0.000576 s. This justifies replacing collective progress with explicit point-to-point ownership. The manual flat fan-out is a static candidate; report no speedup until the user supplies a new profile.
+
+Do not call the manual path a tree or ring: intermediate ranks never forward data. This deliberately avoids the previously failed store-and-forward helpers and their extra 160 MiB copies. Keep all point-to-point calls on the caller thread under `MPI_THREAD_FUNNELED`.
+
+## Validation contract
+
+For every candidate, report: command-line knobs, rank binding, block/depth geometry, MPI-max timed total, wait/progress/compute buckets, progress completions, ready-before-Wait ratio, effective bandwidth, and numerical check result. Reject any candidate that changes FP64 results, `C[q][t][s]` indexing, dimensions, input/output layout, or the timed-region boundary. Disable `TC_PROFILE` only for the final scored run, never while diagnosing overlap.
+
+## References
+
+Load [case-evidence.md](references/case-evidence.md) for the captured profile, source mapping, prior attempt, and the HPCKit/manual page anchors used for the recommendations.

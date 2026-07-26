@@ -1,0 +1,24 @@
+Test Case 1: (4,10000,5000) x (4,10000,5000) -> (10000,10000)
+rank 0 time: 0.79993 s  GFlops: 5000.43
+Case1 profile MPI_MAX seconds [case1-sblock-case2-panelComm]:
+  timed total max: 0.799988
+  C alloc+zero: 0.00837945 s (1.04745%)
+  B buffer alloc: 0.0466729 s (5.8342%)
+  communication post: 0.384942 s (48.1185%)
+  communication wait: 9.7713e-05 s (0.0122143%)
+  A prepack: 0.0210786 s (2.63487%)
+  B pack: 0.0425198 s (5.31506%)
+  compute region: 0.247568 s (30.9465%)
+  tail: 0 s (0%)
+  final barrier wait: 0.0868986 s (10.8625%)
+Case2 profile MPI_MAX seconds [case1-sblock-case2-panelComm]:
+  timed total max: 3.00316
+  C alloc+zero: 0.00719055 s (0.239433%)
+  B buffer alloc: 0.000268334 s (0.00893507%)
+  communication post: 2.06901 s (68.8946%)
+  communication wait: 2.7899 s (92.8988%)
+  A prepack: 0.019503 s (0.649418%)
+  B pack: 0.0487647 s (1.62378%)
+  compute region: 0.174686 s (5.81676%)
+  tail: 0 s (0%)
+  final barrier wait: 0.353779 s (11.7802%)

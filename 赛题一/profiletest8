@@ -1,0 +1,25 @@
+Case1 profile MPI_MAX seconds [case1-sblock-case2-panelComm]:
+  timed total max: 0.951285
+  C alloc+zero: 0.00882898 s (0.928111%)
+  B buffer alloc: 0.02031 s (2.13501%)
+  MPI Ibcast post: 0.00202942 s (0.213335%)
+  MPI comm wait: 0.638589 s (67.1291%)
+  MPI Test progress: 0.394207 s (41.4394%)
+  A prepack: 0.019035 s (2.00097%)
+  B pack: 0.0380343 s (3.9982%)
+  compute region: 0.614077 s (64.5524%)
+  tail: 0 s (0%)
+  final barrier wait: 0.0496456 s (5.21879%)
+
+Case2 profile MPI_MAX seconds [case1-sblock-case2-panelComm]:
+  timed total max: 0.909047
+  C alloc+zero: 0.00848312 s (0.933189%)
+  B buffer alloc: 0.000208063 s (0.022888%)
+  MPI Ibcast post: 0 s (0%)
+  MPI comm wait: 0.706887 s (77.7613%)
+  MPI Test progress: 0 s (0%)
+  A prepack: 0.0054127 s (0.595426%)
+  B pack: 0.0452753 s (4.98052%)
+  compute region: 0.164083 s (18.05%)
+  tail: 0 s (0%)
+  final barrier wait: 0.0393047 s (4.32373%)
