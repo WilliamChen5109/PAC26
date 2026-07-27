@@ -1,0 +1,30 @@
+Test Case 1: (4,10000,5000) x (4,10000,5000) -> (10000,10000)
+Case1 comm: MPI_Ibcast depth 4; KUPL tid0 MPI_Test progress
+rank 0 time: 0.322294 s GFlops: 12411
+Case1 profile MPI_MAX seconds [case1-Ibcast-case2-coarsePipe]:
+  timed total max: 0.322309
+  C alloc+zero: 0.0089441 s (2.77501%)
+  B buffer alloc: 0.0201118 s (6.23991%)
+  communication post: 0.0069165 s (2.14592%)
+  communication wait: 0.0236922 s (7.35078%)
+  communication progress: 0.0368292 s (11.4267%)
+  A prepack: 0.0183178 s (5.6833%)
+  B pack: 0.0179106 s (5.55697%)
+  compute region: 0.24846 s (77.0875%)
+  tail: 0 s (0%)
+  final barrier wait: 0.0199839 s (6.20025%)
+Test Case 2: (4,5000,5000) x (4,4,5000,4000) -> (5000,4,4000)
+Case2 comm: coarse MPI_Isend/Irecv pipe-ring, slots 2, segment 1048576 doubles
+rank 0 time: 0.341081 s   GFlops: 9381.93
+Case2 profile MPI_MAX seconds [case1-Ibcast-case2-coarsePipe]:
+  timed total max: 0.341109
+  C alloc+zero: 0.00814016 s (2.38638%)
+  B buffer alloc: 0.000237453 s (0.0696121%)
+  communication post: 0.00607228 s (1.78016%)
+  communication wait: 0.136849 s (40.1188%)
+  communication progress: 0.0321107 s (9.41363%)
+  A prepack: 0.0193118 s (5.66148%)
+  B pack: 0.0622547 s (18.2507%)
+  compute region: 0.164264 s (48.1558%)
+  tail: 0 s (0%)
+  final barrier wait: 0.0389491 s (11.4184%)

@@ -1,0 +1,32 @@
+Test Case 1: (4,10000,5000) x (4,10000,5000) -> (10000,10000)
+Case1 comm: one-slot KUPL SHM; root packs local source
+rank 0 time: 0.770939 s GFlops: 5188.48
+Case1 profile MPI_MAX seconds [case1-sblock-case2-coarsePipe]:
+  timed total max: 0.771016
+  C alloc+zero: 0.00849906 s (1.10232%)
+  B buffer alloc: 0.0602538 s (7.81485%)
+  communication post: 0.348469 s (45.196%)
+  communication wait: 9.682e-05 s (0.0125575%)
+  communication progress: 0 s (0%)
+  A prepack: 0.0215666 s (2.79716%)
+  B pack: 0.0450582 s (5.84401%)
+  compute region: 0.232579 s (30.1652%)
+  tail: 0 s (0%)
+  final barrier wait: 0.0866299 s (11.2358%)
+
+Test Case 2: (4,5000,5000) x (4,4,5000,4000) -> (5000,4,4000)
+Case2 comm: coarse MPI_Isend/Irecv pipe-ring, slots 2, segment 1048576 doubles
+rank 0 time: 0.336931 s  GFlops: 9497.49
+Case2 profile MPI_MAX seconds [case1-sblock-case2-coarsePipe]:
+  timed total max: 0.336959
+  C alloc+zero: 0.00791978 s (2.35037%)
+  B buffer alloc: 0.000270764 s (0.0803551%)
+  communication post: 0.00564666 s (1.67577%)
+  communication wait: 0.132597 s (39.351%)
+  communication progress: 0.0320438 s (9.50971%)
+  A prepack: 0.0186722 s (5.54137%)
+  B pack: 0.0519757 s (15.4249%)
+  compute region: 0.157277 s (46.6754%)
+  tail: 0 s (0%)
+  final barrier wait: 0.020618 s (6.11884%)
+

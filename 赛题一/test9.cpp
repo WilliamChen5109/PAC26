@@ -1,6 +1,5 @@
-// test8.cpp — FP64 KUPL MMA with case-specific measured communication paths.
-// Case 1 uses one persistent KUPL SHM slot for s-block broadcasts.
-// Case 2 uses a four-deep manual MPI_Isend/MPI_Irecv panel pipeline.
+// test4.cpp — KUPL MMA + kupl::parallel_for.
+// Case1: s-block MPI_Ibcast. Case2: whole-B MPI_Bcast.
 // Official timing: Barrier -> MPI_Wtime -> C alloc/zero + contract +
 // Barrier -> MPI_Wtime -> GFLOPS.
 //
@@ -8,8 +7,6 @@
 // HBM: -DUSE_HBM -DHBM_OFFSET=16 -lnuma
 
 #include <mpi.h>
-#include <climits>
-#include <unistd.h>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -203,8 +200,9 @@ namespace {
 enum ProfilePhase {
     PROFILE_C_LOCAL_ALLOC_ZERO = 0,
     PROFILE_B_BUFFER_ALLOC,
-    PROFILE_COMM_POST,
+    PROFILE_MPI_IBCAST_POST,
     PROFILE_MPI_WAIT,
+    PROFILE_MPI_TEST,
     PROFILE_A_PREPACK,
     PROFILE_B_PACK,
     PROFILE_COMPUTE_REGION,
@@ -244,8 +242,9 @@ void print_profile_summary(const char *case_name, const ProfileStats &local_prof
     const char *names[PROFILE_COUNT] = {
         "C alloc+zero",
         "B buffer alloc",
-        "communication post",
-        "communication wait",
+        "MPI Ibcast post",
+        "MPI comm wait",
+        "MPI Test progress",
         "A prepack",
         "B pack",
         "compute region",
@@ -288,21 +287,88 @@ constexpr int MMA_N_TILE = MMA_N * MMA_N_GROUP;
 #define SB_CHUNK 8
 #endif
 
-// Fixed measured baselines; failed depth/order alternatives are not retained.
-constexpr int PREFETCH_DEPTH_CASE2 = 4;
-constexpr int MANUAL_BCAST_TAG_BASE = 17000;
+// Broadcast prefetch depth: number of B panel buffers kept in flight.
+// Tune per memory budget:
+//   non-root buffer memory = PREFETCH_DEPTH * panel_size
+//   Case1 panel = s*r*8 = 400 MB;  Case2 panel = r*s*8 = 160 MB.
+#ifndef PREFETCH_DEPTH
+#define PREFETCH_DEPTH 4
+#endif
+#ifndef PREFETCH_DEPTH_CASE1
+#define PREFETCH_DEPTH_CASE1 PREFETCH_DEPTH
+#endif
+#ifndef PREFETCH_DEPTH_CASE2
+#define PREFETCH_DEPTH_CASE2 PREFETCH_DEPTH
+#endif
+
+// Case2 logical panel traversal order:
+//   0: ti-major old baseline: (t0,p0),(t0,p1),...
+//   1: pi-major current best: (p0,t0),(p0,t1),...
+#ifndef CASE2_PANEL_ORDER
+#define CASE2_PANEL_ORDER 1
+#endif
+#if CASE2_PANEL_ORDER != 0 && CASE2_PANEL_ORDER != 1
+#error "CASE2_PANEL_ORDER must be 0 (ti-major) or 1 (pi-major)"
+#endif
 
 // Broadcast B in smaller s-direction blocks. MPI still splits work only by q;
 // this is a communication/computation tile size inside each rank.
-constexpr int BCAST_SB_TILES = 64;
+#ifndef BCAST_SB_TILES
+#define BCAST_SB_TILES 64
+#endif
+static_assert(BCAST_SB_TILES > 0, "BCAST_SB_TILES must be positive");
 
-#ifndef USE_KUPL_MMA
-#error "The current measured-best Case 1 path requires KUPL MMA/SHM support"
+#ifndef CASE2_BLOCKING_PANEL_BCAST
+#define CASE2_BLOCKING_PANEL_BCAST 0
+#endif
+#if CASE2_BLOCKING_PANEL_BCAST != 0 && CASE2_BLOCKING_PANEL_BCAST != 1
+#error "CASE2_BLOCKING_PANEL_BCAST must be 0 or 1"
 #endif
 
-// KUPL SHM start is effectively synchronous in the supplied profile and wait
-// is nearly zero, so a second slot adds setup/cleanup without useful overlap.
-constexpr int CASE1_SHM_SLOTS = 1;
+#ifndef CASE2_TREE_PANEL_BCAST
+#define CASE2_TREE_PANEL_BCAST 0
+#endif
+#if CASE2_TREE_PANEL_BCAST != 0 && CASE2_TREE_PANEL_BCAST != 1
+#error "CASE2_TREE_PANEL_BCAST must be 0 or 1"
+#endif
+
+#ifndef CASE2_RING_PANEL_BCAST
+#define CASE2_RING_PANEL_BCAST 0
+#endif
+#if CASE2_RING_PANEL_BCAST != 0 && CASE2_RING_PANEL_BCAST != 1
+#error "CASE2_RING_PANEL_BCAST must be 0 or 1"
+#endif
+
+#ifndef CASE2_PIPE_RING_PANEL_BCAST
+#define CASE2_PIPE_RING_PANEL_BCAST 1
+#endif
+#if CASE2_PIPE_RING_PANEL_BCAST != 0 && CASE2_PIPE_RING_PANEL_BCAST != 1
+#error "CASE2_PIPE_RING_PANEL_BCAST must be 0 or 1"
+#endif
+
+#ifndef CASE2_TREE_SEGMENT_DOUBLES
+#define CASE2_TREE_SEGMENT_DOUBLES (1 << 20)
+#endif
+static_assert(CASE2_TREE_SEGMENT_DOUBLES > 0,
+              "CASE2_TREE_SEGMENT_DOUBLES must be positive");
+
+#ifndef CASE2_RING_SEGMENT_DOUBLES
+#define CASE2_RING_SEGMENT_DOUBLES (1 << 20)
+#endif
+static_assert(CASE2_RING_SEGMENT_DOUBLES > 0,
+              "CASE2_RING_SEGMENT_DOUBLES must be positive");
+
+#ifndef CASE2_PIPE_RING_SEGMENT_DOUBLES
+#define CASE2_PIPE_RING_SEGMENT_DOUBLES (1 << 20)
+#endif
+static_assert(CASE2_PIPE_RING_SEGMENT_DOUBLES > 0,
+              "CASE2_PIPE_RING_SEGMENT_DOUBLES must be positive");
+
+#ifndef CASE2_MPI_TEST_PERIOD
+#define CASE2_MPI_TEST_PERIOD 1
+#endif
+static_assert(CASE2_MPI_TEST_PERIOD > 0,
+              "CASE2_MPI_TEST_PERIOD must be positive");
 
 // kupl::parallel_for — concurrency from OMP_NUM_THREADS (rankfile affinity).
 inline int kupl_nthreads()
@@ -347,226 +413,6 @@ inline void kupl_for_1d(int64_t begin, int64_t end, F &&fn)
 {
     kupl_for_1d_policy(begin, end, KUPL_LOOP_POLICY_STATIC, std::forward<F>(fn));
 }
-
-// OOB callbacks required by the HPCKit KUPL shared-memory communicator.
-// They run on the caller/main thread, so MPI_THREAD_FUNNELED remains valid.
-static int kupl_oob_barrier(void *group)
-{
-    return MPI_Barrier(reinterpret_cast<MPI_Comm>(group));
-}
-
-static int kupl_oob_allgather(const void *sendbuf, void *recvbuf, int count,
-                              void *group, kupl_shm_datatype_t datatype)
-{
-    MPI_Comm mpi = reinterpret_cast<MPI_Comm>(group);
-    switch (datatype) {
-    case KUPL_SHM_DATATYPE_CHAR:
-        return MPI_Allgather(sendbuf, count, MPI_CHAR, recvbuf, count,
-                             MPI_CHAR, mpi);
-    case KUPL_SHM_DATATYPE_INT:
-        return MPI_Allgather(sendbuf, count, MPI_INT, recvbuf, count,
-                             MPI_INT, mpi);
-    case KUPL_SHM_DATATYPE_LONG:
-        return MPI_Allgather(sendbuf, count, MPI_LONG, recvbuf, count,
-                             MPI_LONG, mpi);
-    case KUPL_SHM_DATATYPE_FLOAT:
-        return MPI_Allgather(sendbuf, count, MPI_FLOAT, recvbuf, count,
-                             MPI_FLOAT, mpi);
-    case KUPL_SHM_DATATYPE_DOUBLE:
-        return MPI_Allgather(sendbuf, count, MPI_DOUBLE, recvbuf, count,
-                             MPI_DOUBLE, mpi);
-    default:
-        return KUPL_ERROR;
-    }
-}
-
-// Persistent on-node broadcast. The current measured path uses one slot,
-// reposted only after its previous request has completed. actual_count permits
-// a short final s-block; the request keeps a fixed maximum size.
-struct KuplShmPanelBcast {
-    kupl_shm_comm_h kcomm = nullptr;
-    int rank = 0;
-    int nbuf = 0;
-    int max_count = 0;
-    vector<kupl_shm_win_h> wins;
-    vector<void *> bufs;
-    vector<kupl_shm_request_h> reqs;
-    vector<unsigned char> in_flight;
-
-    bool create(MPI_Comm mpi, int slots, size_t max_elems)
-    {
-        int size = 0;
-        MPI_Comm_rank(mpi, &rank);
-        MPI_Comm_size(mpi, &size);
-        if (slots <= 0 || max_elems > static_cast<size_t>(INT_MAX)) {
-            return false;
-        }
-
-        nbuf = slots;
-        max_count = static_cast<int>(max_elems);
-        kupl_shm_oob_cb_t oob{};
-        oob.oob_barrier = kupl_oob_barrier;
-        oob.oob_allgather = kupl_oob_allgather;
-        void *group = reinterpret_cast<void *>(mpi);
-        if (kupl_shm_comm_create(size, rank, static_cast<int>(getpid()), &oob,
-                                 group, &kcomm) != KUPL_OK ||
-             kcomm == nullptr) {
-            nbuf = 0;
-            return false;
-        }
-
-        wins.assign(static_cast<size_t>(nbuf), nullptr);
-        bufs.assign(static_cast<size_t>(nbuf), nullptr);
-        reqs.assign(static_cast<size_t>(nbuf), nullptr);
-        in_flight.assign(static_cast<size_t>(nbuf), 0);
-        const size_t bytes = max_elems * sizeof(double);
-        for (int slot = 0; slot < nbuf; ++slot) {
-            if (kupl_shm_win_alloc(bytes, kcomm,
-                                   &bufs[static_cast<size_t>(slot)],
-                                   &wins[static_cast<size_t>(slot)]) != KUPL_OK ||
-                kupl_shm_bcast_init(bufs[static_cast<size_t>(slot)], max_count,
-                                    KUPL_SHM_DATATYPE_DOUBLE, 0, kcomm,
-                                    &reqs[static_cast<size_t>(slot)]) !=
-                    KUPL_OK) {
-                cleanup();
-                return false;
-            }
-        }
-        return true;
-    }
-
-    double *buf(int slot) const
-    {
-        return static_cast<double *>(bufs[static_cast<size_t>(slot)]);
-    }
-
-    void post(int slot, const double *root_src, size_t actual_count)
-    {
-        if (actual_count > static_cast<size_t>(max_count)) {
-            std::fprintf(stderr, "KUPL SHM bcast count exceeds slot capacity\n");
-            MPI_Abort(MPI_COMM_WORLD, 1);
-        }
-        if (rank == 0) {
-            std::memcpy(buf(slot), root_src, actual_count * sizeof(double));
-            if (actual_count < static_cast<size_t>(max_count)) {
-                std::memset(buf(slot) + actual_count, 0,
-                            (static_cast<size_t>(max_count) - actual_count) *
-                                sizeof(double));
-            }
-        }
-        if (kupl_shm_request_start(reqs[static_cast<size_t>(slot)]) !=
-            KUPL_OK) {
-            std::fprintf(stderr, "kupl_shm_request_start failed\n");
-            MPI_Abort(MPI_COMM_WORLD, 1);
-        }
-        in_flight[static_cast<size_t>(slot)] = 1;
-    }
-
-    void wait(int slot)
-    {
-        if (!in_flight[static_cast<size_t>(slot)]) {
-            return;
-        }
-        if (kupl_shm_request_wait(reqs[static_cast<size_t>(slot)]) != KUPL_OK) {
-            std::fprintf(stderr, "kupl_shm_request_wait failed\n");
-            MPI_Abort(MPI_COMM_WORLD, 1);
-        }
-        in_flight[static_cast<size_t>(slot)] = 0;
-    }
-
-    void cleanup()
-    {
-        for (int slot = 0; slot < nbuf; ++slot) {
-            if (in_flight[static_cast<size_t>(slot)]) {
-                (void)kupl_shm_request_wait(reqs[static_cast<size_t>(slot)]);
-            }
-            if (reqs[static_cast<size_t>(slot)] != nullptr) {
-                (void)kupl_shm_request_free(reqs[static_cast<size_t>(slot)]);
-            }
-            if (wins[static_cast<size_t>(slot)] != nullptr) {
-                (void)kupl_shm_win_free(wins[static_cast<size_t>(slot)]);
-            }
-        }
-        if (kcomm != nullptr) {
-            (void)kupl_shm_comm_destroy(kcomm);
-        }
-        kcomm = nullptr;
-        nbuf = 0;
-    }
-
-    ~KuplShmPanelBcast() { cleanup(); }
-};
-
-// Fixed flat fan-out panel broadcast. Rank 0 posts one MPI_Isend per peer and
-// each non-root rank preposts one MPI_Irecv. Root sends remain in flight across
-// local B packing and MMA, and complete only when their slot is reused. This
-// avoids collective progress and intermediate-rank forwarding copies.
-struct ManualPanelBcast {
-    MPI_Comm comm = MPI_COMM_NULL;
-    int rank = 0;
-    int size = 1;
-    int nbuf = 0;
-    vector<MPI_Request> recv_req;
-    vector<vector<MPI_Request>> send_req;
-
-    void create(MPI_Comm mpi, int slots)
-    {
-        comm = mpi;
-        MPI_Comm_rank(comm, &rank);
-        MPI_Comm_size(comm, &size);
-        nbuf = slots;
-        recv_req.assign(static_cast<size_t>(nbuf), MPI_REQUEST_NULL);
-        send_req.assign(static_cast<size_t>(nbuf), {});
-    }
-
-    void finish_sends(int slot)
-    {
-        vector<MPI_Request> &reqs = send_req[static_cast<size_t>(slot)];
-        if (!reqs.empty()) {
-            MPI_Waitall(static_cast<int>(reqs.size()), reqs.data(),
-                        MPI_STATUSES_IGNORE);
-            reqs.clear();
-        }
-    }
-
-    void start(int slot, double *buffer, int count, int tag)
-    {
-        finish_sends(slot);
-        if (rank == 0) {
-            vector<MPI_Request> &reqs = send_req[static_cast<size_t>(slot)];
-            for (int dst = 1; dst < size; ++dst) {
-                MPI_Request req = MPI_REQUEST_NULL;
-                MPI_Isend(buffer, count, MPI_DOUBLE, dst, tag, comm, &req);
-                reqs.push_back(req);
-            }
-        } else {
-            MPI_Irecv(buffer, count, MPI_DOUBLE, 0, tag, comm,
-                      &recv_req[static_cast<size_t>(slot)]);
-        }
-    }
-
-    void wait(int slot)
-    {
-        if (rank != 0) {
-            MPI_Wait(&recv_req[static_cast<size_t>(slot)], MPI_STATUS_IGNORE);
-        }
-    }
-
-    void cleanup()
-    {
-        for (int slot = 0; slot < nbuf; ++slot) {
-            if (recv_req[static_cast<size_t>(slot)] != MPI_REQUEST_NULL) {
-                MPI_Wait(&recv_req[static_cast<size_t>(slot)], MPI_STATUS_IGNORE);
-            }
-            finish_sends(slot);
-        }
-        recv_req.clear();
-        send_req.clear();
-        nbuf = 0;
-    }
-
-    ~ManualPanelBcast() { cleanup(); }
-};
 
 #if !PERF
 double check_relative_error(const double *result, const double *reference,
@@ -747,9 +593,13 @@ inline size_t packed_a_offset(int pi, int kb_idx, int qb_idx,
 
 inline void case2_panel_indices(int panel_seq, int p, int t, int &ti, int &pi)
 {
-    (void)p;
-    pi = panel_seq / t;
-    ti = panel_seq - pi * t;
+    if (CASE2_PANEL_ORDER == 1) {
+        pi = panel_seq / t;
+        ti = panel_seq - pi * t;
+    } else {
+        ti = panel_seq / p;
+        pi = panel_seq - ti * p;
+    }
 }
 
 inline int case2_physical_panel_index(int panel_seq, int p, int t)
@@ -758,6 +608,138 @@ inline int case2_physical_panel_index(int panel_seq, int p, int t)
     int pi = 0;
     case2_panel_indices(panel_seq, p, t, ti, pi);
     return ti * p + pi;
+}
+
+inline void case2_tree_bcast_panel(double *buffer, size_t count, MPI_Comm comm)
+{
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(comm, &rank);
+    MPI_Comm_size(comm, &size);
+
+    constexpr size_t segment_elems =
+        static_cast<size_t>(CASE2_TREE_SEGMENT_DOUBLES);
+    constexpr int tag_base = 7300;
+
+    for (size_t off = 0; off < count; off += segment_elems) {
+        const size_t remain = count - off;
+        const int len =
+            static_cast<int>(min(segment_elems, remain));
+
+        for (int mask = 1; mask < size; mask <<= 1) {
+            if (rank < mask) {
+                const int dst = rank + mask;
+                if (dst < size) {
+                    MPI_Send(buffer + off, len, MPI_DOUBLE, dst,
+                             tag_base + mask, comm);
+                }
+            } else if (rank < (mask << 1)) {
+                const int src = rank - mask;
+                MPI_Recv(buffer + off, len, MPI_DOUBLE, src,
+                         tag_base + mask, comm, MPI_STATUS_IGNORE);
+            }
+        }
+    }
+}
+
+inline void case2_ring_bcast_panel(double *buffer, size_t count, MPI_Comm comm)
+{
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(comm, &rank);
+    MPI_Comm_size(comm, &size);
+    if (size <= 1) {
+        return;
+    }
+
+    constexpr size_t segment_elems =
+        static_cast<size_t>(CASE2_RING_SEGMENT_DOUBLES);
+    constexpr int tag = 7400;
+    const int prev = rank - 1;
+    const int next = rank + 1;
+
+    for (size_t off = 0; off < count; off += segment_elems) {
+        const size_t remain = count - off;
+        const int len = static_cast<int>(min(segment_elems, remain));
+
+        if (rank == 0) {
+            MPI_Send(buffer + off, len, MPI_DOUBLE, next, tag, comm);
+        } else {
+            MPI_Recv(buffer + off, len, MPI_DOUBLE, prev, tag, comm,
+                     MPI_STATUS_IGNORE);
+            if (next < size) {
+                MPI_Send(buffer + off, len, MPI_DOUBLE, next, tag, comm);
+            }
+        }
+    }
+}
+
+inline void case2_pipe_ring_bcast_panel(double *buffer, size_t count,
+                                        MPI_Comm comm)
+{
+    int rank = 0;
+    int size = 1;
+    MPI_Comm_rank(comm, &rank);
+    MPI_Comm_size(comm, &size);
+    if (size <= 1) {
+        return;
+    }
+
+    constexpr size_t segment_elems =
+        static_cast<size_t>(CASE2_PIPE_RING_SEGMENT_DOUBLES);
+    constexpr int tag_base = 7500;
+    const int nseg =
+        static_cast<int>((count + segment_elems - 1) / segment_elems);
+    const int next = rank + 1;
+    const int prev = rank - 1;
+
+    vector<MPI_Request> send_req;
+    send_req.reserve(nseg);
+
+    auto seg_len = [&](int seg) {
+        const size_t off = static_cast<size_t>(seg) * segment_elems;
+        return static_cast<int>(min(segment_elems, count - off));
+    };
+
+    if (rank == 0) {
+        for (int seg = 0; seg < nseg; ++seg) {
+            MPI_Request req = MPI_REQUEST_NULL;
+            MPI_Isend(buffer + static_cast<size_t>(seg) * segment_elems,
+                      seg_len(seg), MPI_DOUBLE, next, tag_base + seg, comm,
+                      &req);
+            send_req.push_back(req);
+        }
+        MPI_Waitall(static_cast<int>(send_req.size()), send_req.data(),
+                    MPI_STATUSES_IGNORE);
+        return;
+    }
+
+    vector<MPI_Request> recv_req(nseg, MPI_REQUEST_NULL);
+    for (int seg = 0; seg < nseg; ++seg) {
+        MPI_Irecv(buffer + static_cast<size_t>(seg) * segment_elems,
+                  seg_len(seg), MPI_DOUBLE, prev, tag_base + seg, comm,
+                  &recv_req[seg]);
+    }
+
+    for (int done = 0; done < nseg; ++done) {
+        int seg = MPI_UNDEFINED;
+        MPI_Waitany(nseg, recv_req.data(), &seg, MPI_STATUS_IGNORE);
+        if (seg == MPI_UNDEFINED) {
+            break;
+        }
+        if (next < size) {
+            MPI_Request req = MPI_REQUEST_NULL;
+            MPI_Isend(buffer + static_cast<size_t>(seg) * segment_elems,
+                      seg_len(seg), MPI_DOUBLE, next, tag_base + seg, comm,
+                      &req);
+            send_req.push_back(req);
+        }
+    }
+
+    if (!send_req.empty()) {
+        MPI_Waitall(static_cast<int>(send_req.size()), send_req.data(),
+                    MPI_STATUSES_IGNORE);
+    }
 }
 
 // Templated on the buffer type so either std::vector<double> or DVec (HBM)
@@ -861,7 +843,7 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
 
     if (s_mma < s) {
         if (rank == 0) {
-            cerr << "Error: tiled s-block path requires s to be divisible by "
+            cerr << "Error: tiled Ibcast path requires s to be divisible by "
                  << MMA_N_TILE << endl;
         }
         MPI_Abort(comm, 1);
@@ -876,18 +858,19 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
         static_cast<size_t>(sb_block_tiles) * num_k_blocks * b_block_stride;
 
     double phase_start = MPI_Wtime();
-    const int nbuf = min(CASE1_SHM_SLOTS, max(unit_count, 1));
+    const int nbuf = min(PREFETCH_DEPTH_CASE1, max(unit_count, 1));
     // B buffer alloc stays inside timed region (permanent rules).
-    KuplShmPanelBcast shm_bcast;
-    if (!shm_bcast.create(comm, nbuf, max_raw_block_size)) {
-        if (rank == 0) {
-            std::fprintf(stderr, "KUPL SHM bcast setup failed (Case1)\n");
+    vector<DVec> B_panels(rank != 0 ? nbuf : 0);
+    if (rank != 0) {
+        for (int j = 0; j < nbuf; ++j) {
+            B_panels[j].resize(max_raw_block_size);
         }
-        MPI_Abort(comm, 1);
     }
     DVec A_packed;
     DVec B_packed(max_packed_block_size);
     profile_add(profile, PROFILE_B_BUFFER_ALLOC, MPI_Wtime() - phase_start);
+
+    vector<MPI_Request> panel_req(nbuf, MPI_REQUEST_NULL);
 
     auto unit_panel = [&](int unit) {
         return unit / block_count;
@@ -909,23 +892,21 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
     };
 
     auto panel_buffer = [&](int unit) -> double * {
-        return shm_bcast.buf(unit % nbuf);
-    };
-
-    auto root_block_buffer = [&](int unit) -> const double * {
-        const int pi = unit_panel(unit);
-        const int s0 = block_sb_begin(unit_block(unit)) * MMA_N_TILE;
-        return B_rank0.data() + static_cast<size_t>(pi) * panel_size +
-               static_cast<size_t>(s0) * r;
+        if (rank == 0) {
+            const int pi = unit_panel(unit);
+            const int s0 = block_sb_begin(unit_block(unit)) * MMA_N_TILE;
+            return B_rank0.data() + static_cast<size_t>(pi) * panel_size +
+                   static_cast<size_t>(s0) * r;
+        }
+        return B_panels[unit % nbuf].data();
     };
 
     auto post_panel = [&](int unit) {
         const int block = unit_block(unit);
         const double t0 = MPI_Wtime();
-        shm_bcast.post(unit % nbuf,
-                       rank == 0 ? root_block_buffer(unit) : nullptr,
-                       block_elems(block));
-        profile_add(profile, PROFILE_COMM_POST, MPI_Wtime() - t0);
+        MPI_Ibcast(panel_buffer(unit), static_cast<int>(block_elems(block)),
+                   MPI_DOUBLE, 0, comm, &panel_req[unit % nbuf]);
+        profile_add(profile, PROFILE_MPI_IBCAST_POST, MPI_Wtime() - t0);
     };
 
     for (int j = 0; j < nbuf && j < unit_count; ++j) {
@@ -945,7 +926,7 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
         const int slot = unit % nbuf;
 
         phase_start = MPI_Wtime();
-        shm_bcast.wait(slot);
+        MPI_Wait(&panel_req[slot], MPI_STATUS_IGNORE);
         profile_add(profile, PROFILE_MPI_WAIT, MPI_Wtime() - phase_start);
 
         const int pi = unit_panel(unit);
@@ -979,6 +960,17 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
 
         phase_start = MPI_Wtime();
         kupl_for_1d(0, local_num_tiles, [&](int idx, int tid, int) {
+            if (tid == 0) {
+                int fl;
+                const double mpi_t0 = MPI_Wtime();
+                for (int j = 0; j < nbuf; ++j) {
+                    if (panel_req[j] != MPI_REQUEST_NULL) {
+                        MPI_Test(&panel_req[j], &fl, MPI_STATUS_IGNORE);
+                    }
+                }
+                profile_add(profile, PROFILE_MPI_TEST, MPI_Wtime() - mpi_t0);
+            }
+
             double *c_tiles = thr_c[static_cast<size_t>(tid)].data();
             const int qbg_idx = idx / local_num_sb_chunks;
             const int sb_chunk = idx - qbg_idx * local_num_sb_chunks;
@@ -1095,7 +1087,12 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
     const size_t c_tile_stride = static_cast<size_t>(MMA_M) * MMA_N_TILE;
 
     double phase_start = MPI_Wtime();
-    const int nbuf = min(PREFETCH_DEPTH_CASE2, max(panel_count, 1));
+    const bool case2_direct_panel_bcast =
+        CASE2_TREE_PANEL_BCAST || CASE2_PIPE_RING_PANEL_BCAST ||
+        CASE2_RING_PANEL_BCAST || CASE2_BLOCKING_PANEL_BCAST;
+    const int nbuf = case2_direct_panel_bcast
+                         ? 1
+                         : min(PREFETCH_DEPTH_CASE2, max(panel_count, 1));
     RawDVec A_packed;
     vector<RawDVec> B_panels(rank != 0 ? nbuf : 0);
     if (rank != 0) {
@@ -1108,8 +1105,8 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
                     b_block_stride);
     profile_add(profile, PROFILE_B_BUFFER_ALLOC, MPI_Wtime() - phase_start);
 
-    ManualPanelBcast manual_bcast;
-    manual_bcast.create(comm, nbuf);
+    vector<MPI_Request> panel_req(case2_direct_panel_bcast ? 0 : nbuf,
+                                  MPI_REQUEST_NULL);
 
     auto panel_buffer = [&](int panel_seq) -> double * {
         if (rank == 0) {
@@ -1124,14 +1121,15 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
     auto post_panel = [&](int panel_seq) {
         const int slot = panel_seq % nbuf;
         const double t0 = MPI_Wtime();
-        manual_bcast.start(slot, panel_buffer(panel_seq),
-                           static_cast<int>(panel_size),
-                           MANUAL_BCAST_TAG_BASE + slot);
-        profile_add(profile, PROFILE_COMM_POST, MPI_Wtime() - t0);
+        MPI_Ibcast(panel_buffer(panel_seq), static_cast<int>(panel_size),
+                   MPI_DOUBLE, 0, comm, &panel_req[slot]);
+        profile_add(profile, PROFILE_MPI_IBCAST_POST, MPI_Wtime() - t0);
     };
 
-    for (int j = 0; j < nbuf && j < panel_count; ++j) {
-        post_panel(j);
+    if (!case2_direct_panel_bcast) {
+        for (int j = 0; j < nbuf && j < panel_count; ++j) {
+            post_panel(j);
+        }
     }
 
     phase_start = MPI_Wtime();
@@ -1148,7 +1146,19 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
         const int slot = panel_seq % nbuf;
 
         phase_start = MPI_Wtime();
-        manual_bcast.wait(slot);
+        if (CASE2_TREE_PANEL_BCAST) {
+            case2_tree_bcast_panel(panel_buffer(panel_seq), panel_size, comm);
+        } else if (CASE2_PIPE_RING_PANEL_BCAST) {
+            case2_pipe_ring_bcast_panel(panel_buffer(panel_seq), panel_size,
+                                        comm);
+        } else if (CASE2_RING_PANEL_BCAST) {
+            case2_ring_bcast_panel(panel_buffer(panel_seq), panel_size, comm);
+        } else if (CASE2_BLOCKING_PANEL_BCAST) {
+            MPI_Bcast(panel_buffer(panel_seq), static_cast<int>(panel_size),
+                      MPI_DOUBLE, 0, comm);
+        } else {
+            MPI_Wait(&panel_req[slot], MPI_STATUS_IGNORE);
+        }
         profile_add(profile, PROFILE_MPI_WAIT, MPI_Wtime() - phase_start);
 
         int ti = 0;
@@ -1172,12 +1182,24 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
         });
         profile_add(profile, PROFILE_B_PACK, MPI_Wtime() - phase_start);
 
-        if (rank != 0 && panel_seq + nbuf < panel_count) {
+        if (!case2_direct_panel_bcast && panel_seq + nbuf < panel_count) {
             post_panel(panel_seq + nbuf);
         }
 
         phase_start = MPI_Wtime();
         kupl_for_1d(0, num_tiles, [&](int idx, int tid, int) {
+            if (!case2_direct_panel_bcast && tid == 0 &&
+                (idx % CASE2_MPI_TEST_PERIOD) == 0) {
+                int fl;
+                const double mpi_t0 = MPI_Wtime();
+                for (int j = 0; j < nbuf; ++j) {
+                    if (panel_req[j] != MPI_REQUEST_NULL) {
+                        MPI_Test(&panel_req[j], &fl, MPI_STATUS_IGNORE);
+                    }
+                }
+                profile_add(profile, PROFILE_MPI_TEST, MPI_Wtime() - mpi_t0);
+            }
+
             double *c_tiles = thr_c[static_cast<size_t>(tid)].data();
             const int qbg_idx = idx / num_sb_chunks;
             const int sb_chunk = idx - qbg_idx * num_sb_chunks;
@@ -1267,15 +1289,7 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
             }
         });
         profile_add(profile, PROFILE_COMPUTE_REGION, MPI_Wtime() - phase_start);
-
-        if (rank == 0 && panel_seq + nbuf < panel_count) {
-            post_panel(panel_seq + nbuf);
-        }
     }
-
-    phase_start = MPI_Wtime();
-    manual_bcast.cleanup();
-    profile_add(profile, PROFILE_MPI_WAIT, MPI_Wtime() - phase_start);
 
 }
 
@@ -1483,8 +1497,13 @@ void testcase2(MPI_Comm comm)
         cout << "\nTest Case 2: (" << p << "," << q << "," << r << ") x ("
              << t << "," << p << "," << r << "," << s << ") -> ("
              << q << "," << t << "," << s << ")" << endl;
-        cout << "Case2 panel comm: manual flat Isend/Irecv depth "
-             << PREFETCH_DEPTH_CASE2 << endl;
+        cout << "Case2 panel comm: "
+             << (CASE2_TREE_PANEL_BCAST ? "tree" :
+                 CASE2_PIPE_RING_PANEL_BCAST ? "pipe-ring" :
+                 CASE2_RING_PANEL_BCAST ? "ring" :
+                 CASE2_BLOCKING_PANEL_BCAST ? "blocking" : "ibcast")
+             << endl;
+        cout << "Case2 MPI_Test period: " << CASE2_MPI_TEST_PERIOD << endl;
         if (g_perf) {
             cout << "PERF=1 (skip reference check)" << endl;
         }
@@ -1555,7 +1574,7 @@ int main(int argc, char **argv)
 
     if (provided < MPI_THREAD_FUNNELED) {
         if (rank == 0) {
-            cerr << "Error: MPI_THREAD_FUNNELED is required\n";
+            cerr << "Error: MPI_THREAD_FUNNELED is required for progress test\n";
         }
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
@@ -1564,7 +1583,7 @@ int main(int argc, char **argv)
         if (rank == 0) {
             cerr << "Error: This test requires exactly 8 MPI processes (got "
                  << size << ")\n";
-        } 
+        }
         MPI_Abort(MPI_COMM_WORLD, 1);
     }
 

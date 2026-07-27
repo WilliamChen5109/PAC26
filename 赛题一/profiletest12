@@ -1,0 +1,22 @@
+Test Case 1: (4,10000,5000) x (4,10000,5000) -> (10000,10000)
+rank 0 time: 0.330118 s GFlops: 12116.9
+Case1 profile MPI_MAX seconds [case1-sblock-case2-streamPipeRing]:
+  timed total max: 0.330201
+  C alloc+zero: 0.00815426 s (2.46948%)
+  B buffer alloc: 0.0193548 s (5.86153%)
+  MPI Ibcast post: 0.00733801 s (2.2228%)
+  MPI comm wait: 0.0227746 s (6.89719%)
+  MPI Test progress: 0.0347183 s (10.5143%)
+  A prepack: 0.0191539 s (5.80067%)
+  B pack: 0.0171611 s (5.19717%)
+  compute region: 0.255691 s (77.4349%)
+  tail: 0 s (0%)
+  final barrier wait: 0.0216721 s (6.56331%)
+rank 1 PASS
+rank 5 PASS
+rank 6 PASS
+rank 4 PASS
+rank 3 PASS
+rank 2 PASS
+rank 7 PASS
+rank 0 PASS

@@ -49,7 +49,7 @@ Classify these as negative evidence: the bottleneck is not removable by polling 
 
 ### B. Timed-region/helper source fixes
 
-- Do not restore worker-side `MPI_Test`/`MPI_Testsome`. It produced no useful completions and is incompatible with clean `MPI_THREAD_FUNNELED` ownership.
+- Under the old transport/source, worker-side `MPI_Test`/`MPI_Testsome` produced no useful completions and must not be restored with `MPI_THREAD_FUNNELED`. The measured `test12` SDMA exception below is valid only with one designated KUPL `tid0`, no concurrent caller MPI, and `MPI_THREAD_SERIALIZED`.
 - Keep all MPI and KUPL SHM collective calls on the caller thread. Never reuse a Case 1 SHM slot or Case 2 MPI receive slot before its request completes and its raw B data has been packed locally.
 - Reduce lifecycle cost rather than adding progress machinery: one persistent Case 1 SHM slot and four Case 2 MPI panels are the current fixed policies.
 - Preserve the existing FP64 MMA tile shapes and packing contracts. Optimize loop order, copy placement, alignment, and helper implementation only when the source and destination indexing remain byte-for-byte layout compatible.
@@ -146,9 +146,9 @@ The latest supplied `profile8new` reports Case 1 at 0.89936 s and Case 2 at 1.04
 
 Do not call the manual path a tree or ring: intermediate ranks never forward data. This deliberately avoids the previously failed store-and-forward helpers and their extra 160 MiB copies. Keep all point-to-point calls on the caller thread under `MPI_THREAD_FUNNELED`.
 
-## Measured failure of the fine-grained two-slot async ring (`profiletest11`)
+## Historical failure of the fine-grained two-slot async ring (old `profiletest11`)
 
-The supplied `profiletest11` belongs to the old `test11.cpp` revision that replaced both cases with a two-slot segmented `MPI_Isend`/`MPI_Irecv` pipe-ring and split every KUPL compute region into 16-tile batches for caller-driven `MPI_Testsome` progress. It is negative evidence. The current file named `test11.cpp` may be a later replacement, so match the printed communication label before attributing these numbers.
+This record refers to an earlier `profiletest11`/`test11.cpp` revision that replaced both cases with a two-slot segmented `MPI_Isend`/`MPI_Irecv` pipe-ring and split every KUPL compute region into 16-tile batches for caller-driven `MPI_Testsome` progress. Those old numbers remain negative evidence, but the workspace files named `profiletest11` and `test11.cpp` have since been replaced. Always match the printed communication label and helper symbols before attributing them.
 
 `profiletest10` prints the stale text `Case2 panel comm: MPI_Ibcast depth 4`, but the supplied `test10.cpp` actually calls `case2_pipe_ring_bcast_panel` with segmented `MPI_Isend`/`MPI_Irecv`. Treat the helper symbol and request calls as the provenance authority, not that old label.
 
@@ -174,7 +174,56 @@ Conclusion: reject tile-batch polling as an overlap mechanism. Do not split a Ca
 - Case 2 must beat or at least remain within noise of 0.900314 s MPI-max; reject a candidate if compute rises materially above 0.159558 s or if wait plus progress exceeds the 0.702469 s baseline without compensating reductions elsewhere.
 - Always compare `post + wait + progress + setup/cleanup + induced pack/barrier` and MPI-max total. Separately reduced MPI-max buckets are diagnostic maxima and are not an additive exact wall-time decomposition.
 
-For the `test10.cpp`/`test11.cpp` line, `profiletest10` is the measured baseline and supersedes the older `test8.cpp` communication policy above. The replacement `test11.cpp` is an unmeasured static candidate: Case 1 still uses one SHM slot but rank 0 packs from its original local-HBM source; Case 2 reuses two preallocated pipe-ring slots, calls progress only at whole-panel boundaries, and preserves one monolithic MMA launch per panel. Do not claim improvement until a new profile beats the rollback gates.
+The formerly unmeasured replacement is now represented by the current `profiletest11`: under UCX `posix,sdma,self`, explicit UCX PML, and OpenMP `spread/active`, Case 1 measured 0.771016 s and Case 2 measured 0.336959 s. Accept its Case 2 path and reject its Case 1 path relative to `profiletest12`.
+
+## SDMA split winner and `test13.cpp` hybrid
+
+The following profiles were produced with `UCX_TLS=posix,sdma,self`, `--mca pml ucx`, UCG enabled only for `barrier`, 8 ranks bound by `rankfile_8x36.txt`, and 36 OpenMP threads per rank using `OMP_PROC_BIND=spread`, `OMP_DYNAMIC=false`, `OMP_WAIT_POLICY=active`, and `OMP_MAX_ACTIVE_LEVELS=1`. This transport/source combination is materially different from the earlier ineffective `sm,rc_x` and no-completion experiments.
+
+### Case 1 winner: `test12.cpp`
+
+- `profiletest12` Case 1 MPI-max total is 0.330201 s, versus 0.771016 s for current `profiletest11`: about 2.34x faster and a 57.2% wall-time reduction.
+- The winning path keeps four s-block `MPI_Ibcast` requests in flight. Its post/wait/tid0-progress buckets are 0.007338/0.022775/0.034718 s, versus the one-slot SHM path's 0.348469 s synchronous post and 0.000097 s wait.
+- Local-HBM receive blocks also reduce B pack from 0.045058 s to 0.017161 s. Compute is 0.255691 s and all eight ranks report PASS.
+- The original `test12.cpp` requested `MPI_THREAD_FUNNELED` while calling `MPI_Test` from KUPL `tid0`, and its `vector<vector<double>>` private C tiles did not guarantee 64-byte alignment. The merged `test13.cpp` therefore requests `MPI_THREAD_SERIALIZED` and uses `AlignedDVec64`; this is required correctness/alignment hardening, so remeasure rather than assuming bit-identical timing.
+
+### Case 2 winner: `test11.cpp`
+
+- Current `profiletest11` Case 2 MPI-max total is 0.336959 s with two coarse slots and 1,048,576 doubles per segment.
+- Post/wait/progress are 0.005647/0.132597/0.032044 s; B pack is 0.051976 s; one monolithic MMA launch per panel keeps compute at 0.157277 s; final barrier wait is 0.020618 s.
+- `profiletest12` contains no Case 2 section, so do not invent a numeric comparison from that file. The selection of `test11` Case 2 is based on the user's measured winner and its complete current profile. Run the merged file once with verification enabled because current `profiletest11` does not print PASS lines.
+
+### Current merge policy
+
+- `test13.cpp` must use the `test12` four-deep s-block `MPI_Ibcast` Case 1 and the current `test11` two-slot coarse segmented pipe-ring Case 2.
+- Only the designated Case 1 KUPL `tid0` may call `MPI_Test`; request at least `MPI_THREAD_SERIALIZED`, and never overlap that call with caller-thread MPI.
+- Preserve FP64 MMA, all dimensions/layouts, Case 2 `C[((q)*t+ti)*s+sb]`, and at least 64-byte alignment for timed private tiles.
+- Under the same run environment, rollback if merged Case 1 materially exceeds 0.330201 s or merged Case 2 materially exceeds 0.336959 s. Compare MPI-max total first, then post+wait+progress, compute, pack, and barrier.
+
+## Measured Case2 result of `test14.cpp` whole-panel Ibcast
+
+This comparison uses the same SDMA run policy as `test13`: `UCX_TLS=posix,sdma,self`, explicit UCX PML, UCG enabled only for `barrier`, 8 ranks from `rankfile_8x36.txt`, and 36 OpenMP threads per rank with `OMP_PROC_BIND=spread`, `OMP_DYNAMIC=false`, `OMP_WAIT_POLICY=active`, and `OMP_MAX_ACTIVE_LEVELS=1`. `test14.cpp` keeps Case 1 unchanged and changes only Case 2 from the two-slot coarse segmented pipe-ring to four whole-panel `MPI_Ibcast` requests with one designated KUPL `tid0` performing serialized `MPI_Test` progress.
+
+### Measured change from `profiletest13` to `profiletest14`
+
+- Case 2 MPI-max timed total fell from 0.341109 s to 0.333071 s: 0.008038 s faster, or 2.36%. Accept `test14` as the current measured Case 2 baseline.
+- Exposed communication wait fell from 0.136849 s to 0.132885 s: 0.003964 s. Communication progress fell from 0.032111 s to 0.021734 s. The diagnostic `wait + progress` sum therefore fell from 0.168960 s to 0.154619 s: 0.014341 s, or 8.49%.
+- Communication post rose slightly from 0.006072 s to 0.006603 s.
+- B pack rose from 0.062255 s to 0.070081 s: 0.007827 s, or 12.57%.
+- Compute-region MPI_MAX rose from 0.164264 s to 0.178802 s: 0.014538 s, or 8.85%. This bucket includes the nested KUPL-tid0 MPI progress time, so it is not pure MMA time; subtracting the separately instrumented progress maximum is only an approximate diagnostic because independently reduced maxima can come from different ranks.
+- Final barrier wait rose from 0.038949 s to 0.058123 s: 0.019174 s, or 49.23%. Treat this primarily as evidence of unequal rank arrival times, not proof that the barrier algorithm itself became slow.
+
+Conclusion: the four-deep whole-panel Ibcast path produces a real but small total-time win. Its communication-side gain is larger than the exposed-wait reduction alone, but most of that gain is consumed by increased B-pack, compute/progress interaction, and end-of-case rank imbalance. Four 160 MiB panels mean about 640 MiB of receive buffers/in-flight panel capacity per non-root rank, so depth 4 is near a memory-pressure and balance limit rather than evidence that still greater depth will help.
+
+### New rollback gates and next experiments
+
+- A Case 2 candidate must beat 0.333071 s MPI-max total. Do not accept a lower wait bucket by itself. Compare total first, then `wait + progress`, B pack, compute region, and final barrier.
+- Without a lower total, reject changes that materially exceed the `test14` reference values: `wait + progress` 0.154619 s, B pack 0.070081 s, compute region 0.178802 s, or final barrier 0.058123 s.
+- On the new whole-panel Ibcast/SDMA path only, sweep prefetch depth 2, 3, and 4. Depth 3 is the primary candidate because it reduces panel capacity from roughly 640 MiB to 480 MiB while retaining more overlap than depth 2. Do not test depth above 4 without new evidence.
+- Before another structural rewrite, add per-rank total/wait/progress/pack/compute/barrier diagnostics or gather those values to rank 0. The printed MPI_MAX buckets are independently reduced and may be produced by different ranks; the rank that causes the 0.058123 s barrier must be identified before attributing it to root, receiver order, or collective algorithm.
+- Keep one monolithic KUPL MMA launch per panel. A low-risk polling experiment may make tid0 test the active requests every 2 or 4 tid0-owned tiles instead of every tile. This changes polling frequency only and must not restore the failed 16-tile multi-launch MMA batching. Roll back if the reduced polling raises exposed wait enough to lose total time.
+- A later, higher-risk experiment may broadcast s-column blocks using a committed `MPI_Type_vector` at the root and contiguous receive buffers, reducing each communication unit below a 160 MiB whole panel without a separate root staging copy. Attempt this only after per-rank diagnosis and the depth/poll-interval sweep, because noncontiguous datatype packing may add its own critical-path cost.
+- `profiletest14` contains no visible numerical PASS lines. Run at least one verification-enabled build before treating this measured winner as score-ready; preserve FP64, all dimensions/layouts, and `C[((q)*t+ti)*s+sb]` exactly.
 
 ## Validation contract
 

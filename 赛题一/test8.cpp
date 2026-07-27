@@ -1085,11 +1085,11 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
 
         phase_start = MPI_Wtime();
         kupl_for_1d(0, pack_n, [&](int flat, int, int) {
-            const int sb_idx = flat / num_k_blocks;
+            se2_rowmajorconst int sb_idx = flat / num_k_blocks;
             const int kb_idx = flat - sb_idx * num_k_blocks;
             const int kb = kb_idx * MMA_K_MAIN;
             const int kc = min(MMA_K_MAIN, r - kb);
-            pack_b_case2_rowmajor(
+            pack_b_ca(
                 B_tp,
                 B_packed.data() +
                     (static_cast<size_t>(kb_idx) * num_sb + sb_idx) *

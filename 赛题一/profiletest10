@@ -1,0 +1,32 @@
+Test Case 1: (4,10000,5000) x (4,10000,5000) -> (10000,10000)
+rank 0 time: 0.734783 s GFlops: 5443.79
+Case1 profile MPI_MAX seconds [case1-sblock-case2-panelComm]:
+  timed total max: 0.734855
+  C alloc+zero: 0.00848231 s (1.15428%)
+  B buffer alloc: 0.0459647 s (6.25494%)
+  communication post: 0.363 s (49.3976%)
+  communication wait: 8.2942e-05 s (0.0112869%)
+  A prepack: 0.020471 s (2.78571%)
+  B pack: 0.0481461 s (6.55179%)
+  compute region: 0.230962 s (31.4297%)
+  tail: 0 s (0%)
+  final barrier wait: 0.0568411 s (7.73501%)
+
+Test Case 2: (4,5000,5000) x (4,4,5000,4000) -> (5000,4,4000)
+Case2 panel comm: MPI_Ibcast depth 4
+rank 6 PASS
+rank 5 PASS
+rank 4 PASS
+rank 7 PASS
+rank 0 time: 0.900312 s  GFlops: 3554.33
+Case2 profile MPI_MAX seconds [case1-sblock-case2-panelComm]:
+  timed total max: 0.900314
+  C alloc+zero: 0.00796019 s (0.884157%)
+  B buffer alloc: 0.000271574 s (0.0301644%)
+  communication post: 0 s (0%)
+  communication wait: 0.702469 s (78.0248%)
+  A prepack: 0.0199369 s (2.21444%)
+  B pack: 0.0448542 s (4.98206%)
+  compute region: 0.159558 s (17.7225%)
+  tail: 0 s (0%)
+  final barrier wait: 0.039231 s (4.35748%)
