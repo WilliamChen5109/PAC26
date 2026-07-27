@@ -340,7 +340,7 @@ static_assert(PREFETCH_DEPTH_CASE1 >= 1,
               "PREFETCH_DEPTH_CASE1 must be at least one");
 
 #ifndef PREFETCH_DEPTH_CASE2
-#define PREFETCH_DEPTH_CASE2 4
+#define PREFETCH_DEPTH_CASE2 2
 #endif
 static_assert(PREFETCH_DEPTH_CASE2 >= 1,
               "PREFETCH_DEPTH_CASE2 must be at least one");
