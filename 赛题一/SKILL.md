@@ -146,6 +146,36 @@ The latest supplied `profile8new` reports Case 1 at 0.89936 s and Case 2 at 1.04
 
 Do not call the manual path a tree or ring: intermediate ranks never forward data. This deliberately avoids the previously failed store-and-forward helpers and their extra 160 MiB copies. Keep all point-to-point calls on the caller thread under `MPI_THREAD_FUNNELED`.
 
+## Measured failure of the fine-grained two-slot async ring (`profiletest11`)
+
+The supplied `profiletest11` belongs to the old `test11.cpp` revision that replaced both cases with a two-slot segmented `MPI_Isend`/`MPI_Irecv` pipe-ring and split every KUPL compute region into 16-tile batches for caller-driven `MPI_Testsome` progress. It is negative evidence. The current file named `test11.cpp` may be a later replacement, so match the printed communication label before attributing these numbers.
+
+`profiletest10` prints the stale text `Case2 panel comm: MPI_Ibcast depth 4`, but the supplied `test10.cpp` actually calls `case2_pipe_ring_bcast_panel` with segmented `MPI_Isend`/`MPI_Irecv`. Treat the helper symbol and request calls as the provenance authority, not that old label.
+
+### Case 1 regression versus `profiletest10`
+
+- MPI-max timed total rose from 0.734855 s to 0.946337 s.
+- The measured-fast one-slot SHM path cost 0.363000 s post plus 0.000083 s wait. The async ring instead cost 0.430551 s wait plus 0.247328 s progress, or 0.677879 s before counting induced compute/barrier changes.
+- Compute rose from 0.230962 s to 0.469461 s, about 2.03x, and final barrier wait rose from 0.056841 s to 0.072920 s.
+
+Conclusion: do not replace Case 1's one-slot persistent KUPL SHM with the old two-slot point-to-point ring. The lower post bucket did not lower the communication critical path. Retain SHM unless a documented API removes the synchronous publication/root-copy cost without adding setup, progress, cleanup, or locality penalties.
+
+### Case 2 regression versus `profiletest10`
+
+- MPI-max timed total rose from 0.900314 s to 1.192510 s.
+- Wait fell from 0.702469 s to 0.627319 s, but 0.183000 s of explicit progress made wait plus progress 0.810319 s.
+- Compute rose from 0.159558 s to 0.484709 s, about 3.04x; B pack rose from 0.044854 s to 0.058409 s; final barrier wait rose from 0.039231 s to 0.143058 s.
+
+Conclusion: reject tile-batch polling as an overlap mechanism. Do not split a Case 1 or Case 2 KUPL region into 16-tile launches, and do not restore worker-side MPI progress. If Case 2 is pipelined again, keep one monolithic `kupl_for_1d` MMA launch per panel, keep MPI on the caller thread, progress only at whole-panel boundaries, and allocate request/status arrays once for reuse.
+
+### Rollback gates after `profiletest11`
+
+- Case 1 must beat or at least remain within noise of 0.734855 s MPI-max; reject a candidate if compute rises materially above 0.230962 s or if SHM post plus wait exceeds the 0.363083 s baseline without a lower total.
+- Case 2 must beat or at least remain within noise of 0.900314 s MPI-max; reject a candidate if compute rises materially above 0.159558 s or if wait plus progress exceeds the 0.702469 s baseline without compensating reductions elsewhere.
+- Always compare `post + wait + progress + setup/cleanup + induced pack/barrier` and MPI-max total. Separately reduced MPI-max buckets are diagnostic maxima and are not an additive exact wall-time decomposition.
+
+For the `test10.cpp`/`test11.cpp` line, `profiletest10` is the measured baseline and supersedes the older `test8.cpp` communication policy above. The replacement `test11.cpp` is an unmeasured static candidate: Case 1 still uses one SHM slot but rank 0 packs from its original local-HBM source; Case 2 reuses two preallocated pipe-ring slots, calls progress only at whole-panel boundaries, and preserves one monolithic MMA launch per panel. Do not claim improvement until a new profile beats the rollback gates.
+
 ## Validation contract
 
 For every candidate, report: command-line knobs, rank binding, block/depth geometry, MPI-max timed total, wait/progress/compute buckets, progress completions, ready-before-Wait ratio, effective bandwidth, and numerical check result. Reject any candidate that changes FP64 results, `C[q][t][s]` indexing, dimensions, input/output layout, or the timed-region boundary. Disable `TC_PROFILE` only for the final scored run, never while diagnosing overlap.
