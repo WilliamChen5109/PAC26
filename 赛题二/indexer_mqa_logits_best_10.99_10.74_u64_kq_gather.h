@@ -1,5 +1,5 @@
 #pragma once
-// INDEXER_SME_BF16_VERSION 2026-07-27 best_10.84_9.89_paired_u64_kq
+// INDEXER_SME_BF16_VERSION 2026-07-27 best_10.99_9.74_paired_u64_kq
 
 #include <cstdlib>
 #include <cstdint>
