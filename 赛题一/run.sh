@@ -1,13 +1,15 @@
-export UCX_TLS=sm,self
-export OMPI_MCA_btl=vader,self
+export UCX_TLS=posix,sdma,self
 export OMP_NUM_THREADS=36
 export OMP_PLACES=cores
-export OMP_PROC_BIND=close
-
-# CPU: rankfile → NUMA 8..15；内存优先绑到配对 HBM 24..31
-# OOM 可把 --preferred 改成去掉（仅 CPU 绑核），或确认容量后再用 -m
+export OMP_PROC_BIND=spread
+export OMP_DYNAMIC=false
+export OMP_WAIT_POLICY=active
+export OMP_MAX_ACTIVE_LEVELS=1
+unset OMPI_MCA_btl
 mpirun -np 8 --rankfile rankfile_8x36.txt \
-    -x UCX_TLS -x OMPI_MCA_btl \
-    -x OMP_NUM_THREADS -x OMP_PLACES -x OMP_PROC_BIND \
-    bash -c 'hbm=$(( ${OMPI_COMM_WORLD_LOCAL_RANK} + 24 ));
-             exec numactl --preferred="$hbm" ./tensor_contraction'
+  -mca pml ucx \
+  -mca coll_ucg_enable_coll barrier \
+  -x UCX_TLS \
+  -x OMP_NUM_THREADS -x OMP_PLACES -x OMP_PROC_BIND \
+  -x OMP_DYNAMIC -x OMP_WAIT_POLICY -x OMP_MAX_ACTIVE_LEVELS \
+  ./tensor_contraction

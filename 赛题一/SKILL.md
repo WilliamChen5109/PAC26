@@ -5,7 +5,16 @@ description: Profile and optimize FP64-only MPI tensor contractions on Kunpeng H
 
 # FP64 MPI Kunpeng optimizer
 
-Use this skill to turn a timed profile plus `test8.cpp`-style source into an evidence-backed diagnosis and a safe optimization plan. Preserve FP64 arithmetic, tensor equations, dimensions, input/output layout, and the exact `C[q][t][s]` index expression. The target machine may be offline: perform static file/profile analysis and requested edits only; never probe, compile, launch, or benchmark an environment unless explicitly authorized.
+Use this skill to turn a timed profile plus the official baseline source `F:\code\PAC\赛题一\v1.cpp` into an evidence-backed diagnosis and a safe optimization plan. Treat `v1.cpp` as the source of truth for the mathematical definition, data layout, initial MPI decomposition, and timed-region boundary. Preserve FP64 arithmetic, tensor equations, dimensions, input/output layout, and the exact `C[q][t][s]` index expression. The target machine may be offline: perform static file/profile analysis and requested edits only; never probe, compile, launch, or benchmark an environment unless explicitly authorized.
+
+## Competition partition invariant
+
+- The contest fixes the initial distributed-data decomposition to **`q` only**. Each rank owns the `q_per_proc` slice created by the official `v1.cpp` outside the timed region and computes that slice for the complete `s` dimension.
+- Never change the initial data split or introduce an MPI ownership decomposition along `s`. Do not add `s_per_proc`, rank-dependent `s` ownership, an `s`-scatter, or a result redistribution caused by splitting `s`; such changes add communication and invalidate the judging contract.
+- Code outside the measured interval is immutable. In particular, do not change dimensions, `q_per_proc`, generation/allocation of `A_local` and `B_full`, the initial per-rank data layout, the barriers and `MPI_Wtime` boundaries, reference calculation, validation, or output logic.
+- Optimizations are allowed only inside the interval from the existing `start_time = MPI_Wtime()` to the existing `end_time = MPI_Wtime()`, including `C_local` allocation, the contraction implementation and necessary helpers executed there, and communication performed there.
+- The B broadcast is inside the timed region and may be optimized or replaced with an equivalent communication scheme. Communication blocking or local packing/compute tiling along `s` is permitted only as an internal Bcast/kernel implementation detail: it must not change rank ownership, the fixed outside-timing input split, or the requirement that every rank produces all `s` columns for its local `q` slice.
+- When reviewing a candidate against `v1.cpp`, verify: Case 1 output remains `q_per_proc * s`; Case 2 output remains `q_per_proc * t * s`; helpers receive local `q` and full global `s`; and no required setup or communication cost is moved outside the official timed interval.
 
 ## Workflow
 
@@ -213,17 +222,85 @@ This comparison uses the same SDMA run policy as `test13`: `UCX_TLS=posix,sdma,s
 - Compute-region MPI_MAX rose from 0.164264 s to 0.178802 s: 0.014538 s, or 8.85%. This bucket includes the nested KUPL-tid0 MPI progress time, so it is not pure MMA time; subtracting the separately instrumented progress maximum is only an approximate diagnostic because independently reduced maxima can come from different ranks.
 - Final barrier wait rose from 0.038949 s to 0.058123 s: 0.019174 s, or 49.23%. Treat this primarily as evidence of unequal rank arrival times, not proof that the barrier algorithm itself became slow.
 
-Conclusion: the four-deep whole-panel Ibcast path produces a real but small total-time win. Its communication-side gain is larger than the exposed-wait reduction alone, but most of that gain is consumed by increased B-pack, compute/progress interaction, and end-of-case rank imbalance. Four 160 MiB panels mean about 640 MiB of receive buffers/in-flight panel capacity per non-root rank, so depth 4 is near a memory-pressure and balance limit rather than evidence that still greater depth will help.
+Conclusion: the four-deep whole-panel Ibcast path produces a real but small total-time win. Its communication-side gain is larger than the exposed-wait reduction alone, but most of that gain is consumed by increased B-pack, compute/progress interaction, and end-of-case rank imbalance. Each panel is 160 MB (152.588 MiB), so depth 4 means about 640 MB (610.352 MiB) of raw receive-slot capacity per non-root rank. Depth 4 is near a memory-pressure and balance limit rather than evidence that still greater depth will help.
 
 ### New rollback gates and next experiments
 
-- A Case 2 candidate must beat 0.333071 s MPI-max total. Do not accept a lower wait bucket by itself. Compare total first, then `wait + progress`, B pack, compute region, and final barrier.
+- At the depth-4 stage, a Case 2 candidate had to beat 0.333071 s MPI-max total. This gate is superseded by the measured depth-2 result below. Do not accept a lower wait bucket by itself. Compare total first, then `wait + progress`, B pack, compute region, and final barrier.
 - Without a lower total, reject changes that materially exceed the `test14` reference values: `wait + progress` 0.154619 s, B pack 0.070081 s, compute region 0.178802 s, or final barrier 0.058123 s.
-- On the new whole-panel Ibcast/SDMA path only, sweep prefetch depth 2, 3, and 4. Depth 3 is the primary candidate because it reduces panel capacity from roughly 640 MiB to 480 MiB while retaining more overlap than depth 2. Do not test depth above 4 without new evidence.
+- On the new whole-panel Ibcast/SDMA path only, depth 2 and 3 have now both been reported as the best range; retain depth 4 only as historical comparison. Do not test depth above 4 without new evidence.
 - Before another structural rewrite, add per-rank total/wait/progress/pack/compute/barrier diagnostics or gather those values to rank 0. The printed MPI_MAX buckets are independently reduced and may be produced by different ranks; the rank that causes the 0.058123 s barrier must be identified before attributing it to root, receiver order, or collective algorithm.
 - Keep one monolithic KUPL MMA launch per panel. A low-risk polling experiment may make tid0 test the active requests every 2 or 4 tid0-owned tiles instead of every tile. This changes polling frequency only and must not restore the failed 16-tile multi-launch MMA batching. Roll back if the reduced polling raises exposed wait enough to lose total time.
 - A later, higher-risk experiment may broadcast s-column blocks using a committed `MPI_Type_vector` at the root and contiguous receive buffers, reducing each communication unit below a 160 MiB whole panel without a separate root staging copy. Attempt this only after per-rank diagnosis and the depth/poll-interval sweep, because noncontiguous datatype packing may add its own critical-path cost.
-- `profiletest14` contains no visible numerical PASS lines. Run at least one verification-enabled build before treating this measured winner as score-ready; preserve FP64, all dimensions/layouts, and `C[((q)*t+ti)*s+sb]` exactly.
+- The earlier depth-4 `profiletest14` snapshot contained no visible numerical PASS lines. The file has since been replaced by the depth-2 run described below; preserve profile/source provenance when comparing them.
+
+## Measured Case2 depth-2/3 follow-up
+
+The current `profiletest14` is a depth-2 whole-panel `MPI_Ibcast` run, not the earlier depth-4 run. The user reports that depth 2 and depth 3 are both in the best-performing range. Only depth 2 has exact counters in the supplied file, so record depth 3 qualitatively until its full profile is retained; do not invent depth-3 bucket values.
+
+### Exact depth-2 result
+
+- MPI-max timed total is 0.304657 s, versus 0.333071 s at depth 4: 0.028414 s faster, or 8.53%. This supersedes 0.333071 s as the current measured Case 2 rollback gate.
+- Communication wait is 0.098227 s and progress is 0.014169 s. Their diagnostic sum is 0.112397 s, versus 0.154619 s at depth 4: 0.042222 s lower, or 27.31%.
+- B pack fell from 0.070081 s to 0.063175 s. Compute region changed only slightly from 0.178802 s to 0.181068 s.
+- Final barrier wait fell from 0.058123 s to 0.012339 s, a 78.77% reduction. This confirms that depth 4 was inducing substantial rank-arrival imbalance and/or memory/transport contention; the prior barrier regression was not evidence that the barrier collective itself needed tuning.
+- Post rose slightly from 0.006603 s to 0.006934 s, which is negligible relative to the reductions in wait/progress and barrier.
+- The file visibly prints PASS for ranks 0, 4, 5, and 7. It does not contain visible PASS lines for every rank, so require one retained all-rank verification log before final scored acceptance.
+
+Conclusion: more in-flight whole panels are harmful on this SDMA path. Depth 2 uses about 320 MB (305.176 MiB) of raw receive-slot capacity per non-root rank, versus 640 MB (610.352 MiB) at depth 4, and produces better communication progress, B-pack behavior, and rank balance. Use depth 2 as the reproducible default; keep depth 3 as a reported co-winner to retest for run-to-run stability.
+
+### Completed build/run parameter sweep
+
+- The user completed the proposed `make.sh`/`run.sh` experiments. The original measured parameter combination remains the best overall baseline: `UCX_TLS=posix,sdma,self`, explicit UCX PML, UCG enabled only for `barrier`, 8 ranks from `rankfile_8x36.txt`, 36 OpenMP threads per rank, `OMP_PLACES=cores`, `OMP_PROC_BIND=spread`, `OMP_DYNAMIC=false`, `OMP_WAIT_POLICY=active`, and `OMP_MAX_ACTIVE_LEVELS=1`.
+- `-O2` and `-O3` produced no meaningful performance difference. Keep `-O2` as the reproducible build baseline and do not spend further tuning time on optimization-level sweeps unless the source structure or compiler version changes materially.
+- Treat the other tested compiler/runtime/binding variants as negative evidence for the current `test14` source and platform. Change one source mechanism at a time from the original baseline rather than combining it with another environment sweep.
+
+### Measured compute geometry, failed polling candidate, and current `test15.cpp`
+
+The current `profiletest14` makes computation the next justified target: Case 2 MPI-max total is 0.304657 s and `compute region` is 0.181068 s (59.43%). That bucket includes 0.014169 s of nested MPI progress, but the remaining approximately 0.167 s is still the largest single component.
+
+- Measured fixed baseline: `QB_GROUP=5` is better than the tested alternatives. Keep it fixed unless a materially different KUPL kernel changes the register/cache geometry.
+- Measured fixed baseline: `MMA_K_MAIN=128` is better than the tested K=512 candidate. Reject K=512 for this source/platform and restore K=128; do not repeat the larger-K experiment without a materially different KUPL API or source structure.
+- Preserve `MMA_N_GROUP=1`, `SB_CHUNK=8`, the Case 2 panel order, depth 2 whole-panel `MPI_Ibcast`, FP64 buffers, and `C[((q)*t+ti)*s+sb]`.
+- **Confirmed ineffective by the user:** the former `test15.cpp` interval-4 polling candidate did not provide a useful improvement. It made KUPL `tid0` call `MPI_Test` once every four tid0-owned tiles instead of every tile. Do not restore interval 4, try interval 2, or begin a broader polling-frequency sweep for the unchanged depth-2 whole-panel source. Reducing progress calls can trade a smaller progress bucket for later request completion and does not directly remove the dominant FP64 tile work.
+- The measured `test15.cpp` was regenerated from the unmodified `test14.cpp` baseline and instead uses **persistent tile-major C accumulation** for Case 2. For each `(ti,qb,sb)` tile, it keeps the `32 x 16` FP64 accumulator in an aligned/HBM `C_accum` buffer across all four `pi` panels, preserving the original `pi` accumulation order. It converts that tile layout to the official `C[((q)*t+ti)*s+sb]` row layout once after all panels finish.
+- This removes the baseline's repeated row-layout traffic inside every panel: after `pi==0`, tiles are no longer copied back from `C_local` before MMA, and tiles are no longer copied to `C_local` after each of the sixteen panels. The final materialization is included in `PROFILE_COMPUTE_REGION`; it must not be hidden outside the timed interval or charged as zero-cost setup.
+- The candidate preserves depth-2 whole-panel `MPI_Ibcast`, per-tile serialized tid0 progress, one monolithic KUPL launch per panel, FP64 MMA, panel order, dimensions, rank ownership, and the exact output index. `test14.cpp` remains the immutable rollback source.
+- Cost/risk: with the current local Case 2 dimensions (`q=625`, `t=4`, `s=4000`), `C_accum` contains 10,240,000 doubles, approximately 78.125 MiB per rank. Its allocation, initialization, and deallocation remain inside the timed contract; setup is charged to `B buffer alloc`, while total time captures teardown. The extra capacity and tile-major accesses can increase HBM traffic, setup time, or rank imbalance.
+- Validate without `PERF=1` and retain PASS from all eight ranks before final acceptance. Compare `compute region` first, but also reject a revision if the saved C-copy work is offset by higher buffer setup/cleanup, communication wait/progress, or final-barrier imbalance. Do not infer success merely from one reduced bucket because MPI-max buckets may come from different ranks.
+
+### Measured `profiletest15` win and reported tail-latency risk
+
+The supplied `profiletest15` confirms that persistent tile-major Case 2 accumulation is a real performance win, not merely a static candidate. Relative to the current depth-2 `profiletest14` rollback baseline:
+
+- MPI-max timed total fell from 0.304657 s to 0.287421 s: 0.017236 s lower, or 5.66%. Rank 0 printed 0.287396 s and 11134.5 GFlop/s, versus 10503.6 GFlop/s for `profiletest14`, an increase of about 6.01%.
+- Compute region fell from 0.181068 s to 0.168550 s: 0.012518 s lower, or 6.91%. This is the primary expected evidence that removing repeated C row-layout load/store traffic worked.
+- B pack fell from 0.063175 s to 0.056017 s: 0.007158 s lower, or 11.33%. Wait fell by 0.001518 s, communication post by 0.001237 s, and final barrier by 0.003274 s. These secondary changes may reflect better rank/traffic interaction rather than direct effects of the C layout.
+- Communication progress rose from 0.014169 s to 0.018552 s: 0.004383 s higher. Therefore the win did not come from reducing polling; it is consistent with the structural C-traffic optimization despite retaining the original per-tile progress policy.
+- The profile prints `PERF=1 (skip reference check)`. It proves performance but is **not** a numerical-validation PASS log. Retain one non-PERF run showing PASS on all eight ranks before treating the revision as scored-safe.
+
+The user also reports a low-probability large slowdown. Treat typical speed and tail stability as separate acceptance dimensions: one 0.287421 s sample cannot characterize the distribution. The profiled revision allocated raw `C_accum` storage but first-touched it lazily during the four `pi==0` panels using one 4096-byte `memset` per `32 x 16` tile. Those page-sized faults/clears were interleaved with KUPL scheduling and MPI/SDMA progress, making this new allocation pattern a plausible source of occasional jitter; system noise and rank-specific transport imbalance remain alternative causes.
+
+The current stability candidate keeps the measured persistent-C mechanism but moves initialization into one dedicated parallel first-touch pass immediately after `C_accum` allocation. KUPL workers clear contiguous 4096-double (32 KiB) chunks, and the old panel-local 4 KiB tile clears are removed. This work remains inside the official timed interval and is included in `B buffer alloc`; it is not free setup. The expected tradeoff is a possibly larger setup bucket in exchange for lower compute/communication tail variance. Do not claim that this stabilization works until it is measured.
+
+Run at least 10 repetitions under the established binding/SDMA environment and retain min/median/p90/max for MPI-max total. Also retain each run's MPI-max buffer setup, wait, progress, compute, and final barrier values; per-rank values are preferable because independently reduced bucket maxima may come from different ranks. Keep the pre-zero revision only if median remains near the measured winner and p90/max improve. Roll it back if setup raises normal-path total materially, or if median/p90 do not improve. The 0.304657 s `test14` total remains the structural rollback reference, while the pre-stabilization 0.287421 s result is the typical-performance target.
+
+Do not combine the stability experiment with a Case 1 rewrite. Extending persistent tile-major accumulation to Case 1 would require 12,800,000 doubles, approximately 97.656 MiB per rank, and would alter a second mature compute/communication path. If Case 2 stability is confirmed, evaluate Case 1 persistent C as a separate candidate and profile so any gain, memory pressure, or new variance can be attributed cleanly.
+
+### Concrete `MPI_Type_vector` s-block experiment
+
+This experiment is mathematically and MPI-type-signature compatible with the Case 2 layout. Each physical B panel is an `r x s` FP64 row-major matrix. For an s-column block beginning at `s0`, rank 0 can broadcast directly from `B_panel + s0` with one committed root datatype created by `MPI_Type_vector(r, block_cols, s, MPI_DOUBLE, ...)`, while every non-root rank receives `r * block_cols` contiguous `MPI_DOUBLE` values. The root and receiver type maps differ, but their type signatures contain the same ordered number of FP64 elements, which is valid for `MPI_Ibcast`.
+
+Use the following guarded design:
+
+- Preserve the depth-2 whole-panel source as the rollback baseline. First test `block_cols=2048`: two blocks per 4000-column panel, approximately 78.125 MiB and 74.463 MiB. Test `block_cols=1024` second: four blocks, approximately 39.0625 MiB for full blocks and 35.400 MiB for the 928-column tail. All block widths remain multiples of the 16-column MMA tile.
+- Commit only the required full-block and tail datatypes once inside the timed contract, before posting requests. Keep them committed until every nonblocking collective using them has completed, then free them inside the same timed contract. Include datatype commit/free cost in the profile rather than hiding it.
+- At rank 0, pack directly from the original panel with `s_ld=s` and `sb=s0`. At non-root ranks, pack from the contiguous receive slot with `s_ld=block_cols` and `sb=0`. Using the same stride on both sides is incorrect and would change the data mapping.
+- Keep logical order `pi -> ti -> s-block`, so every output element accumulates the four `pi` contributions in the existing FP64 order. Preserve `C[((q)*t+ti)*s+sb]` and use the global `s0` only when loading/storing C.
+- Reuse a receive slot only after its `MPI_Ibcast` is complete and its raw block has been packed locally. Keep one monolithic KUPL launch per received s-block and retain the single serialized tid0 MPI-progress owner.
+- This removes explicit root staging memcpy, but it cannot eliminate MPI's internal packing of the noncontiguous root datatype. UCX/Open MPI may pack the vector synchronously in `MPI_Ibcast` or during `MPI_Test`, increasing root post/progress time. Add per-rank post/progress counters so that an internal root-pack bottleneck is visible.
+
+Rollback unless the candidate beats 0.304657 s MPI-max total. In particular, reject it if the smaller units merely move time from wait into root post/progress, if the increased 32 or 64 collective units raise startup cost, or if final barrier imbalance returns. Prefer the 2048-column/roughly-80-MiB candidate first because it halves the communication unit while adding only one extra collective per panel; the 1024-column/roughly-40-MiB candidate is the more aggressive fallback.
 
 ## Validation contract
 

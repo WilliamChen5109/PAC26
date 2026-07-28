@@ -1,15 +1,18 @@
 Test Case 2: (4,5000,5000) x (4,4,5000,4000) -> (5000,4,4000)
-Case2 comm: whole-panel MPI_Ibcast depth 4; KUPL tid0 MPI_Test progress
-rank 0 time: 0.333043 s   GFlops: 9608.37
+Case2 comm: whole-panel MPI_Ibcast depth 2; KUPL tid0 MPI_Test progress
+rank 5 PASS
+rank 4 PASS
+rank 7 PASS
+rank 0 time: 0.304657 s   GFlops: 10503.6
 Case2 profile MPI_MAX seconds [case1-Ibcast-case2-Ibcast]:
-  timed total max: 0.333071
-  C alloc+zero: 0.0080725 s (2.42366%)
-  B buffer alloc: 0.000293995 s (0.0882679%)
-  communication post: 0.00660336 s (1.98257%)
-  communication wait: 0.132885 s (39.8967%)
-  communication progress: 0.0217339 s (6.5253%)
-  A prepack: 0.0188152 s (5.64901%)
-  B pack: 0.0700812 s (21.0409%)
-  compute region: 0.178802 s (53.683%)
+  timed total max: 0.304657
+  C alloc+zero: 0.00833172 s (2.73478%)
+  B buffer alloc: 0.000320725 s (0.105274%)
+  communication post: 0.00693385 s (2.27595%)
+  communication wait: 0.0982272 s (32.2419%)
+  communication progress: 0.0141693 s (4.65089%)
+  A prepack: 0.0197238 s (6.4741%)
+  B pack: 0.063175 s (20.7364%)
+  compute region: 0.181068 s (59.4334%)
   tail: 0 s (0%)
-  final barrier wait: 0.0581226 s (17.4505%)
+  final barrier wait: 0.012339 s (4.05014%)
