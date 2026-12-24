@@ -304,7 +304,7 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
 // Test Case 1: (p,q,r) x (p,s,r) -> (q,s)
 // 输入: A[p][q][r], B[p][s][r]
 // 输出: C[q][s]
-// 划分: 在q维度上划分到8个进程 
+// 划分: 在q维度上划分到8个进程
 // ====================
 void testcase1(MPI_Comm comm)
 {
@@ -316,7 +316,7 @@ void testcase1(MPI_Comm comm)
     const int q_per_proc = q / size; // 5000
 
     if (rank == 0) {
-        cout << "\nTest Case 1: (" << p << "," << q << "," << r << ") x (" 
+        cout << "\nTest Case 1: (" << p << "," << q << "," << r << ") x ("
              << p << "," << s << "," << r << ") -> (" << q << "," << s << ")" << endl;
     }
 
@@ -372,7 +372,7 @@ void testcase1(MPI_Comm comm)
             for (int si = 0; si < s; ++si) {
                 double sum = 0.0;
                 for (int ri = 0; ri < r; ++ri) {
-                    sum += A_local[pi * q_per_proc * r + qi * r + ri] 
+                    sum += A_local[pi * q_per_proc * r + qi * r + ri]
                          * B_local[pi * s * r + si * r + ri];
                 }
                 C_ref[qi * s + si] += sum;
@@ -459,8 +459,8 @@ void testcase2(MPI_Comm comm)
     const int q_per_proc = q / size; // 1250
 
     if (rank == 0) {
-        cout << "\nTest Case 2: (" << p << "," << q << "," << r << ") x (" 
-             << t << "," << p << "," << r << "," << s << ") -> (" 
+        cout << "\nTest Case 2: (" << p << "," << q << "," << r << ") x ("
+             << t << "," << p << "," << r << "," << s << ") -> ("
              << q_per_proc << "," << t << "," << s << ")" << endl;
     }
 

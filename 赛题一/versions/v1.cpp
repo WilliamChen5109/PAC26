@@ -181,7 +181,7 @@ void testcase1(MPI_Comm comm)
     const int q_per_proc = q / size; // 5000
 
     if (rank == 0) {
-        cout << "\nTest Case 1: (" << p << "," << q << "," << r << ") x (" 
+        cout << "\nTest Case 1: (" << p << "," << q << "," << r << ") x ("
              << p << "," << s << "," << r << ") -> (" << q << "," << s << ")" << endl;
     }
 
@@ -237,7 +237,7 @@ void testcase1(MPI_Comm comm)
             for (int si = 0; si < s; ++si) {
                 double sum = 0.0;
                 for (int ri = 0; ri < r; ++ri) {
-                    sum += A_local[pi * q_per_proc * r + qi * r + ri] 
+                    sum += A_local[pi * q_per_proc * r + qi * r + ri]
                          * B_local[pi * s * r + si * r + ri];
                 }
                 C_ref[qi * s + si] += sum;
@@ -388,8 +388,8 @@ void testcase2(MPI_Comm comm)
     const int q_per_proc = q / size; // 625
 
     if (rank == 0) {
-        cout << "\nTest Case 2: (" << p << "," << q << "," << r << ") x (" 
-             << t << "," << p << "," << r << "," << s << ") -> (" 
+        cout << "\nTest Case 2: (" << p << "," << q << "," << r << ") x ("
+             << t << "," << p << "," << r << "," << s << ") -> ("
              << q << "," << t << "," << s << ")" << endl;
     }
 

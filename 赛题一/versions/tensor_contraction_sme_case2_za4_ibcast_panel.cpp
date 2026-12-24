@@ -237,13 +237,61 @@ __arm_new("za") void sme_gemm_gather_fp64(
     constexpr int SME_MAX_FP64_LANES = 32;
     alignas(64) double temp_b[SME_MAX_FP64_LANES];
 
-    for (int i = 0; i < M; i += 2 * svl) {
+#define CASE2_ZA4_MOPA4(TILE, PG, BASE)                                      \
+    do {                                                                      \
+        svfloat64_t vec_a##TILE##0 =                                          \
+            svld1_f64((PG), A + (BASE) + (k + 0) * lda);                     \
+        svfloat64_t vec_a##TILE##1 =                                          \
+            svld1_f64((PG), A + (BASE) + (k + 1) * lda);                     \
+        svfloat64_t vec_a##TILE##2 =                                          \
+            svld1_f64((PG), A + (BASE) + (k + 2) * lda);                     \
+        svfloat64_t vec_a##TILE##3 =                                          \
+            svld1_f64((PG), A + (BASE) + (k + 3) * lda);                     \
+        svmopa_za64_f64_m((TILE), (PG), pg_j, vec_a##TILE##0, vec_b0);       \
+        svmopa_za64_f64_m((TILE), (PG), pg_j, vec_a##TILE##1, vec_b1);       \
+        svmopa_za64_f64_m((TILE), (PG), pg_j, vec_a##TILE##2, vec_b2);       \
+        svmopa_za64_f64_m((TILE), (PG), pg_j, vec_a##TILE##3, vec_b3);       \
+    } while (0)
+
+#define CASE2_ZA4_MOPA2(TILE, PG, BASE)                                      \
+    do {                                                                      \
+        svfloat64_t vec_a##TILE##0 =                                          \
+            svld1_f64((PG), A + (BASE) + (k + 0) * lda);                     \
+        svfloat64_t vec_a##TILE##1 =                                          \
+            svld1_f64((PG), A + (BASE) + (k + 1) * lda);                     \
+        svmopa_za64_f64_m((TILE), (PG), pg_j, vec_a##TILE##0, vec_b0);       \
+        svmopa_za64_f64_m((TILE), (PG), pg_j, vec_a##TILE##1, vec_b1);       \
+    } while (0)
+
+#define CASE2_ZA4_MOPA1(TILE, PG, BASE)                                      \
+    do {                                                                      \
+        svfloat64_t vec_a##TILE = svld1_f64((PG), A + (BASE) + k * lda);     \
+        svmopa_za64_f64_m((TILE), (PG), pg_j, vec_a##TILE, vec_b);           \
+    } while (0)
+
+#define CASE2_ZA4_STORE(TILE, PG, BASE)                                      \
+    do {                                                                      \
+        svfloat64_t col_data##TILE =                                          \
+            svread_ver_za64_f64_m(svundef_f64(), (PG), (TILE), col);         \
+        double *c_ptr##TILE = C + (BASE) + static_cast<size_t>(j + col) * ldc;\
+        svst1_f64((PG), c_ptr##TILE, col_data##TILE);                        \
+    } while (0)
+
+    for (int i = 0; i < M; i += 4 * svl) {
         const int i0_limit = min(svl, M - i);
         const int i1 = i + svl;
+        const int i2 = i + 2 * svl;
+        const int i3 = i + 3 * svl;
         const int i1_limit = (i1 < M) ? min(svl, M - i1) : 0;
+        const int i2_limit = (i2 < M) ? min(svl, M - i2) : 0;
+        const int i3_limit = (i3 < M) ? min(svl, M - i3) : 0;
         const bool has_i1 = (i1_limit > 0);
+        const bool has_i2 = (i2_limit > 0);
+        const bool has_i3 = (i3_limit > 0);
         svbool_t pg_i0 = svwhilelt_b64(0, i0_limit);
         svbool_t pg_i1 = svwhilelt_b64(0, i1_limit);
+        svbool_t pg_i2 = svwhilelt_b64(0, i2_limit);
+        svbool_t pg_i3 = svwhilelt_b64(0, i3_limit);
 
         for (int j = 0; j < N; j += svl) {
             const int j_limit = min(svl, N - j);
@@ -273,32 +321,15 @@ __arm_new("za") void sme_gemm_gather_fp64(
                 }
                 svfloat64_t vec_b3 = svld1_f64(pg_j, temp_b);
 
-                svfloat64_t vec_a00 =
-                    svld1_f64(pg_i0, A + i + (k + 0) * lda);
-                svfloat64_t vec_a01 =
-                    svld1_f64(pg_i0, A + i + (k + 1) * lda);
-                svfloat64_t vec_a02 =
-                    svld1_f64(pg_i0, A + i + (k + 2) * lda);
-                svfloat64_t vec_a03 =
-                    svld1_f64(pg_i0, A + i + (k + 3) * lda);
-                svmopa_za64_f64_m(0, pg_i0, pg_j, vec_a00, vec_b0);
-                svmopa_za64_f64_m(0, pg_i0, pg_j, vec_a01, vec_b1);
-                svmopa_za64_f64_m(0, pg_i0, pg_j, vec_a02, vec_b2);
-                svmopa_za64_f64_m(0, pg_i0, pg_j, vec_a03, vec_b3);
-
+                CASE2_ZA4_MOPA4(0, pg_i0, i);
                 if (has_i1) {
-                    svfloat64_t vec_a10 =
-                        svld1_f64(pg_i1, A + i1 + (k + 0) * lda);
-                    svfloat64_t vec_a11 =
-                        svld1_f64(pg_i1, A + i1 + (k + 1) * lda);
-                    svfloat64_t vec_a12 =
-                        svld1_f64(pg_i1, A + i1 + (k + 2) * lda);
-                    svfloat64_t vec_a13 =
-                        svld1_f64(pg_i1, A + i1 + (k + 3) * lda);
-                    svmopa_za64_f64_m(1, pg_i1, pg_j, vec_a10, vec_b0);
-                    svmopa_za64_f64_m(1, pg_i1, pg_j, vec_a11, vec_b1);
-                    svmopa_za64_f64_m(1, pg_i1, pg_j, vec_a12, vec_b2);
-                    svmopa_za64_f64_m(1, pg_i1, pg_j, vec_a13, vec_b3);
+                    CASE2_ZA4_MOPA4(1, pg_i1, i1);
+                }
+                if (has_i2) {
+                    CASE2_ZA4_MOPA4(2, pg_i2, i2);
+                }
+                if (has_i3) {
+                    CASE2_ZA4_MOPA4(3, pg_i3, i3);
                 }
             }
 
@@ -314,20 +345,15 @@ __arm_new("za") void sme_gemm_gather_fp64(
                 }
                 svfloat64_t vec_b1 = svld1_f64(pg_j, temp_b);
 
-                svfloat64_t vec_a00 =
-                    svld1_f64(pg_i0, A + i + (k + 0) * lda);
-                svfloat64_t vec_a01 =
-                    svld1_f64(pg_i0, A + i + (k + 1) * lda);
-                svmopa_za64_f64_m(0, pg_i0, pg_j, vec_a00, vec_b0);
-                svmopa_za64_f64_m(0, pg_i0, pg_j, vec_a01, vec_b1);
-
+                CASE2_ZA4_MOPA2(0, pg_i0, i);
                 if (has_i1) {
-                    svfloat64_t vec_a10 =
-                        svld1_f64(pg_i1, A + i1 + (k + 0) * lda);
-                    svfloat64_t vec_a11 =
-                        svld1_f64(pg_i1, A + i1 + (k + 1) * lda);
-                    svmopa_za64_f64_m(1, pg_i1, pg_j, vec_a10, vec_b0);
-                    svmopa_za64_f64_m(1, pg_i1, pg_j, vec_a11, vec_b1);
+                    CASE2_ZA4_MOPA2(1, pg_i1, i1);
+                }
+                if (has_i2) {
+                    CASE2_ZA4_MOPA2(2, pg_i2, i2);
+                }
+                if (has_i3) {
+                    CASE2_ZA4_MOPA2(3, pg_i3, i3);
                 }
             }
 
@@ -336,31 +362,37 @@ __arm_new("za") void sme_gemm_gather_fp64(
                     temp_b[idx] = B[k + static_cast<size_t>(j + idx) * ldb];
                 }
                 svfloat64_t vec_b = svld1_f64(pg_j, temp_b);
-                svfloat64_t vec_a0 = svld1_f64(pg_i0, A + i + k * lda);
-                svmopa_za64_f64_m(0, pg_i0, pg_j, vec_a0, vec_b);
+                CASE2_ZA4_MOPA1(0, pg_i0, i);
                 if (has_i1) {
-                    svfloat64_t vec_a1 =
-                        svld1_f64(pg_i1, A + i1 + k * lda);
-                    svmopa_za64_f64_m(1, pg_i1, pg_j, vec_a1, vec_b);
+                    CASE2_ZA4_MOPA1(1, pg_i1, i1);
+                }
+                if (has_i2) {
+                    CASE2_ZA4_MOPA1(2, pg_i2, i2);
+                }
+                if (has_i3) {
+                    CASE2_ZA4_MOPA1(3, pg_i3, i3);
                 }
             }
 
             for (int col = 0; col < j_limit; ++col) {
-                svfloat64_t col_data0 =
-                    svread_ver_za64_f64_m(svundef_f64(), pg_i0, 0, col);
-                double *c_ptr0 = C + i + static_cast<size_t>(j + col) * ldc;
-                svst1_f64(pg_i0, c_ptr0, col_data0);
-
+                CASE2_ZA4_STORE(0, pg_i0, i);
                 if (has_i1) {
-                    svfloat64_t col_data1 =
-                        svread_ver_za64_f64_m(svundef_f64(), pg_i1, 1, col);
-                    double *c_ptr1 =
-                        C + i1 + static_cast<size_t>(j + col) * ldc;
-                    svst1_f64(pg_i1, c_ptr1, col_data1);
+                    CASE2_ZA4_STORE(1, pg_i1, i1);
+                }
+                if (has_i2) {
+                    CASE2_ZA4_STORE(2, pg_i2, i2);
+                }
+                if (has_i3) {
+                    CASE2_ZA4_STORE(3, pg_i3, i3);
                 }
             }
         }
     }
+
+#undef CASE2_ZA4_MOPA4
+#undef CASE2_ZA4_MOPA2
+#undef CASE2_ZA4_MOPA1
+#undef CASE2_ZA4_STORE
 }
 
 #else
@@ -540,7 +572,7 @@ void tensor_contract_1(vector<double>& A_local, vector<double>& B_rank0,
 // Test Case 1: (p,q,r) x (p,s,r) -> (q,s)
 // 输入: A[p][q][r], B[p][s][r]
 // 输出: C[q][s]
-// 划分: 在q维度上划分到8个进程 
+// 划分: 在q维度上划分到8个进程
 // ====================
 void testcase1(MPI_Comm comm)
 {
@@ -552,7 +584,7 @@ void testcase1(MPI_Comm comm)
     const int q_per_proc = q / size; // 5000
 
     if (rank == 0) {
-        cout << "\nTest Case 1: (" << p << "," << q << "," << r << ") x (" 
+        cout << "\nTest Case 1: (" << p << "," << q << "," << r << ") x ("
              << p << "," << s << "," << r << ") -> (" << q << "," << s << ")" << endl;
     }
 
@@ -608,7 +640,7 @@ void testcase1(MPI_Comm comm)
             for (int si = 0; si < s; ++si) {
                 double sum = 0.0;
                 for (int ri = 0; ri < r; ++ri) {
-                    sum += A_local[pi * q_per_proc * r + qi * r + ri] 
+                    sum += A_local[pi * q_per_proc * r + qi * r + ri]
                          * B_local[pi * s * r + si * r + ri];
                 }
                 C_ref[qi * s + si] += sum;
@@ -634,47 +666,67 @@ void tensor_contract_2(vector<double> &A_local, vector<double> &B_rank0,
     int rank;
     MPI_Comm_rank(comm, &rank);
 
-    vector<double> B_buffer;
-    double *B_local = nullptr;
-    size_t b_local_size = static_cast<size_t>(t) * p * r * s;
+    const int panel_count = t * p;
+    const size_t panel_size = static_cast<size_t>(r) * s;
+    vector<double> B_panels[2];
 
-    if (rank == 0) {
-        B_local = B_rank0.data();
-    } else {
-        B_buffer.resize(b_local_size);
-        B_local = B_buffer.data();
+    if (rank != 0) {
+        B_panels[0].resize(panel_size);
+        B_panels[1].resize(panel_size);
     }
-
-    MPI_Bcast(B_local, b_local_size, MPI_DOUBLE, 0, comm);
 
     vector<double> C_partial(static_cast<size_t>(q) * s);
 
-    for (int ti = 0; ti < t; ++ti) {
-        for (int pi = 0; pi < p; ++pi) {
-            const double *B_tp =
-                B_local + (static_cast<size_t>(ti) * p + pi) * r * s;
-            const double *A_p =
-                A_local.data() + static_cast<size_t>(pi) * q * r;
+    MPI_Request panel_req[2] = {MPI_REQUEST_NULL, MPI_REQUEST_NULL};
 
-            double *C_out;
-            int ldc;
-            if (pi == 0) {
-                C_out = C_local.data() + static_cast<size_t>(ti) * s;
-                ldc = t * s;
-            } else {
-                C_out = C_partial.data();
-                ldc = s;
-            }
+    auto panel_buffer = [&](int panel, int slot) -> double * {
+        if (rank == 0) {
+            return B_rank0.data() + static_cast<size_t>(panel) * panel_size;
+        }
+        return B_panels[slot].data();
+    };
 
-            sme_gemm_gather_parallel(s, q, r,
-                                     B_tp, s,
-                                     A_p, r,
-                                     C_out, ldc);
+    auto post_panel = [&](int panel, int slot) {
+        double *buf = panel_buffer(panel, slot);
+        MPI_Ibcast(buf, panel_size, MPI_DOUBLE, 0, comm, &panel_req[slot]);
+    };
 
-            if (pi != 0) {
-                add_case2_partial(C_local.data(), C_partial.data(),
-                                  q, s, t, ti);
-            }
+    post_panel(0, 0);
+
+    for (int panel = 0; panel < panel_count; ++panel) {
+        const int slot = panel & 1;
+        const int next_panel = panel + 1;
+
+        MPI_Wait(&panel_req[slot], MPI_STATUS_IGNORE);
+
+        if (next_panel < panel_count) {
+            post_panel(next_panel, slot ^ 1);
+        }
+
+        const int ti = panel / p;
+        const int pi = panel - ti * p;
+        const double *B_tp = panel_buffer(panel, slot);
+        const double *A_p =
+            A_local.data() + static_cast<size_t>(pi) * q * r;
+
+        double *C_out;
+        int ldc;
+        if (pi == 0) {
+            C_out = C_local.data() + static_cast<size_t>(ti) * s;
+            ldc = t * s;
+        } else {
+            C_out = C_partial.data();
+            ldc = s;
+        }
+
+        sme_gemm_gather_parallel(s, q, r,
+                                 B_tp, s,
+                                 A_p, r,
+                                 C_out, ldc);
+
+        if (pi != 0) {
+            add_case2_partial(C_local.data(), C_partial.data(),
+                              q, s, t, ti);
         }
     }
 }
@@ -695,8 +747,8 @@ void testcase2(MPI_Comm comm)
     const int q_per_proc = q / size; // 1250
 
     if (rank == 0) {
-        cout << "\nTest Case 2: (" << p << "," << q << "," << r << ") x (" 
-             << t << "," << p << "," << r << "," << s << ") -> (" 
+        cout << "\nTest Case 2: (" << p << "," << q << "," << r << ") x ("
+             << t << "," << p << "," << r << "," << s << ") -> ("
              << q_per_proc << "," << t << "," << s << ")" << endl;
     }
 

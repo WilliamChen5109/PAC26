@@ -1,0 +1,21 @@
+task,step,change,case1,case2,unit
+tensor,0,baseline,20.8991,13.6636,s
+tensor,1,MMA 初版,6.24,4.68,s
+tensor,2,选择性 HBM 放置,2.91,1.48,s
+tensor,3,两阶段 N 分组复用,1.65,0.94,s
+tensor,4,两算例缩并换序,0.93,0.62,s
+tensor,5,NEON 打包与 M 向复用,0.74,0.49,s
+tensor,6,B 打包固定宽度复制,0.5,0.25,s
+tensor,7,NEON r4 连续输出,0.48,0.24,s
+tensor,8,固定线程团队与 SME 分组,0.29,0.22,s
+tensor,9,FB 的 A 供数预取,0.29,0.2,s
+tensor,10,p32 的 AC/FB 依赖调度,0.22,0.18,s
+indexer,0,baseline,0.01868,0.024033,TFLOPS
+indexer,1,供数布局重构,0.0347,0.0474,TFLOPS
+indexer,2,SME 矩阵化,4.316065,3.04571,TFLOPS
+indexer,3,双 tile 融合,4.582068,3.473904,TFLOPS
+indexer,4,打包低开销,5.339498,3.829707,TFLOPS
+indexer,5,KV block 复用,7.709189,5.654421,TFLOPS
+indexer,6,私有 K 与首触重叠,10.323802,9.98972,TFLOPS
+indexer,7,流水与动态补位,14.06812,13.458532,TFLOPS
+indexer,8,面板批处理与 ZA 生命周期复用,14.461446,14.424649,TFLOPS

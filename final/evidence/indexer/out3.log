@@ -1,0 +1,15 @@
+VARIANT clean_hip11   job 1919527   node cn00574   (single-variant block extracted from the batch log)
+NUM_THREADS=38 CPU_LIST=0-37 MEM_NODE=16
+Total Number of Testcases: 2
+================================================================================
+Running on Testcase 1:
+Parameters: seq_len = 30, seq_len_kv = 16384, num_heads = 64, dim = 128
+cos_diff: 2.842171e-14
+Performance: 14.004483 TFLOPS
+================================================================================
+Running on Testcase 2:
+Parameters: seq_len = 128, seq_len_kv = 12288, num_heads = 32, dim = 128
+cos_diff: 2.642331e-14
+Performance: 14.142348 TFLOPS
+================================================================================
+All Tests Ends

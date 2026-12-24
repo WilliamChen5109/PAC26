@@ -1,0 +1,12 @@
+*.sh text eol=lf
+*.md text eol=lf
+*.log text eol=lf
+*.csv text eol=lf
+*.sha256 text eol=lf
+*.cpp -text
+*.h -text
+*.txt -text
+*.zip binary
+*.pptx binary
+*.png binary
+*.pdf binary

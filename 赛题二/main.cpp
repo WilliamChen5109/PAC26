@@ -11,6 +11,7 @@
 #include "allocator.h"
 #include "testcase.h"
 #include "ref_mqa_logits.h"
+
 #include "indexer_mqa_logits.h"
 
 constexpr int64_t BLOCK_SIZE = 64;
@@ -96,6 +97,7 @@ void run_test(const TestcaseParams &p, int64_t rand_seed = 0)
         double flops = 2.0 * total_context_len * p.next_n * p.num_heads * p.dim;
         double avg_time_usage_us = total_time_usage_us / (p.num_runs - 1);
         std::cout << std::fixed << std::setprecision(6);
+        std::cout << "cost time: " << avg_time_usage_us << std::endl;
         std::cout << "Performance: " << (flops / avg_time_usage_us) / (1e12 / 1e6) << " TFLoPs" << std::endl;
     }
 }

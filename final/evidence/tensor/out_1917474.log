@@ -1,0 +1,36 @@
+BEGIN direct=sdma
+
+Test Case 1: (s,t,p) x (s,u,q) x (t,u,r) -> (p,q,r), shapes: (4,4000,4000) x (4,4000,4000) x (4000,4000,4) -> (4000,4000,4)
+Optimization: Reorder layouts for contiguous inner loops
+rank 0 time: 0.23374 s
+Result written to tensor_data/result_tc1.bin
+
+Test Case 2: (s,p,t) x (t,q,u) x (u,r,s) -> (p,q,r), shapes: (8000,8000,2) x (2,4000,4000) x (4000,2,8000) -> (8000,4000,2)
+Optimization: Reorder layouts for contiguous inner loops
+rank 0 time: 0.183047 s
+Result written to tensor_data/result_tc2.bin
+校验配置:
+  标准答案: tensor_data/result_tc1_check.bin
+  结果: tensor_data/result_tc1.bin
+  维度: p=4000, q=4000, r=4
+  元素数: 64000000
+
+========================================
+结果: PASS
+  误差元素数: 0 / 64000000
+  最大绝对误差: 1.382432e-10
+  最大相对误差: 1.964740e-06
+  容差: 1.000000e-08
+校验配置:
+  标准答案: tensor_data/result_tc2_check.bin
+  结果: tensor_data/result_tc2.bin
+  维度: p=8000, q=4000, r=2
+  元素数: 64000000
+
+========================================
+结果: PASS
+  误差元素数: 0 / 64000000
+  最大绝对误差: 1.264198e-10
+  最大相对误差: 6.514941e-06
+  容差: 1.000000e-08
+END direct=sdma

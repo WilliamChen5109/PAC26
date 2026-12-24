@@ -1,0 +1,21 @@
+task,step,change,case1,case2,unit
+tensor,0,Baseline,70.3333,13.3215,GFLOPS
+tensor,1,mma初版,434.782,50.5204,GFLOPS
+tensor,2,case1 pack复用 case2 padding扩展,732.861,324.213,GFLOPS
+tensor,3,双缓冲通信优化,1343.69,1203.43,GFLOPS
+tensor,4,计算过程加MPI_Test推进下一块ibcast,2465.57,1433.42,GFLOPS
+tensor,5,使用HBM内存 用libnuma,3075.67,2369.07,GFLOPS
+tensor,6,omp优化计算且再次优化通信,4311.69,3399.42,GFLOPS
+tensor,7,更换更优编译选项 启用sdma,12116.9,9519.95,GFLOPS
+tensor,8,调参和再次改通信,13424.8,10630.7,GFLOPS
+tensor,9,合并A_packed/B_packed/B接收缓冲/C_accum,15695.6,12512.5,GFLOPS
+tensor,10,首面板等待清零并行常驻通信,17065.6,13033.5,GFLOPS
+indexer,0,Baseline,0.0395,0.0439,TFLOPS
+indexer,1,SME BF16 外积内核,6.75,6.31,TFLOPS
+indexer,2,Q pair 重排 + 32-token K 打包,9.62,8.91,TFLOPS
+indexer,3,ReLU / weight / head 融合,10.46,9.88,TFLOPS
+indexer,4,KV block 调度,10.95,11.55,TFLOPS
+indexer,5,FullBlockTask 面板化 + 长驻 SME,11.36,12.33,TFLOPS
+indexer,6,16-token phase + 四 ZA-tile,12.25,13.28,TFLOPS
+indexer,7,N=1 权重循环外提,12.359292,13.782926,TFLOPS
+indexer,8,SVE TBL + indexed FMLA,12.35881,13.96211,TFLOPS

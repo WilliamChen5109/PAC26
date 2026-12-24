@@ -1,41 +1,29 @@
-# PAC 并行应用挑战赛—indexer_mqa_logits赛题
-## 编译
-### 用GCC编译
-```shell
-source /fs_real_a800/PAC2026/HPCKit26/HPCKit/latest/setvars.sh --use-gcc
-g++ -O3 -march=armv9-a+sme+sve2 -fopenmp -lnuma main.cpp -o main
+# 初赛赛题二 · 分页 Indexer 融合算子
+
+主入口是 [indexer_bf16_paged_mqa_logits](indexer_mqa_logits.h)。输入 Q 和分页 KV 使用 BF16。内核按相邻维度成对打包，用 SME BFMOPA 进行 FP32 累加，随后完成 ReLU、加权求和及无效区掩码。每个 KV 块包含 64 个 token，所有测试使用 64 个 head，每个 head 的维度为 128。
+
+| 用例 | Batch | next_n | 平均 KV 长度 |
+| --- | ---: | ---: | ---: |
+| Case 1 | 32 | 2 | 1,024 |
+| Case 2 | 128 | 1 | 4,096 |
+
+在本目录加载毕昇环境，准备 libnuma 开发文件与 numactl。以下命令构建 KUPL 和 OpenMP 两个版本。若只使用 OpenMP，设置 `BUILD_BACKEND=omp`。
+
+```bash
+export HPCKIT_ROOT=/path/to/HPCKit/latest
+source "$HPCKIT_ROOT/setvars.sh"
+BUILD_BACKEND=both bash make.sh
 ```
-### 用Bisheng编译
-```shell
-clang++ -O3 -stdlib=libc++ -march=armv9-a+sme+sve2 -fopenmp -rtlib=compiler-rt -unwindlib=libunwind -lnuma main.cpp -o main
+
+在获得计算资源的节点上运行以下命令。脚本按 32 个工作线程配置，默认绑定 CPU 0–31。可用 `CPU_RANGE`、`CPU_NODE` 和 `MEM_NODE` 指定分配到的资源。[分配器](allocator.h)按 CPU 节点号加 16 选择配对内存，迁移平台时需要核对节点拓扑。
+
+```bash
+BIN=./main_kupl bash test.sh
+BIN=./main_omp bash test.sh
 ```
-## 运行
-### 执行命令
-在当前目录下配置 `test.sh` 测试脚本（线程数和绑定配置供参考）：
-```shell
-NUM_THREADS=32
-OMP_NUM_THREADS=$NUM_THREADS OMP_PROC_BIND=close taskset -c 1-$NUM_THREADS ./main
-```
-在当前目录下使用多端提交测试任务：
-```shell
-dsub -x job -o 'pwd'/out_%J.log -e 'pwd'/err_%J.log -nl PAC -A PAC "bash test.sh"
-```
-测试任务执行时间一般在 60s 以内。
-### 输出示例
-```
-Total Number of Testcases: 2
-========================================
-Running on Testcase 1:
-Parameters: batch_size = 32, next_n = 2, avg_kv = 1024
-cos_diff: xxx
-Performance: xxx TFLOPS
-========================================
-Running on Testcase 2:
-Parameters: batch_size = 128, next_n = 1, avg_kv = 4096
-cos_diff: xxx
-Performance: xxx TFLOPS
-========================================
-All Tests Ends
-```
-### 精度要求
-精度要求 `cos_diff < 5e-6`，根据测试输出的性能结果 `TFLOPS` 进行评分。
+
+[驱动程序](main.cpp)运行 100 次，首轮预热，其余 99 次用于计算平均算子耗时与 TFLOPS。正确性检查对照[双精度参考](ref_mqa_logits.h)，要求掩码一致且 `cos_diff < 5e-6`。本地版驱动额外打印微秒耗时，辅助头文件 `utils.h` 沿用主分支可正常调用的 BF16 转换函数。
+
+- [实验笔记](experiments/notes/)和[历史头文件](experiments/versions/)记录不同阶段，笔记中的文件名对应当时的工作目录。
+- [性能分析驱动](profile_kernel.cpp)、[perf 脚本](profile_kernel_perf.sh)与 [PGO 脚本](pgo.sh)用于开发实验。PGO 脚本会通过多瑙提交作业。
+- [原题包](../赛题二.zip)保留原始框架。[初赛截图](../文档/indexer.png)来自队伍答辩材料。
